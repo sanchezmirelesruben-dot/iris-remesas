@@ -34,9 +34,22 @@ contract Remesa {
         uint256 amountMXN;
         uint64 deadline; // reservation expiry while Reserved, payment deadline while Assigned
         uint64 paidAt;
+        uint64 createdAt; // when the sender reserved it (ticket date)
         Status status;
         string folio;
     }
+
+    /// Public profile tied to the connected wallet (msg.sender). The photo lives in Bulletin; only its CID is stored.
+    struct Profile {
+        string username; // unique, 3-32 chars of [a-z0-9_], starts with a letter; it is also the key to receive money
+        string name;
+        string description;
+        string avatarCid;
+    }
+
+    uint256 public constant MAX_NAME = 64;
+    uint256 public constant MAX_DESCRIPTION = 280;
+    uint256 public constant MAX_CID = 128;
 
     uint256 public constant RATE_SCALE = 1e6;
     uint256 public constant RESERVE_TTL = 15 minutes;
@@ -57,10 +70,18 @@ contract Remesa {
     mapping(uint256 => Transfer) public transfers;
     uint256 public nextId; // id of the last transfer; ids start at 1
 
+    // Privacy: only aliases/usernames are lookup keys. The CLABE is never a key and never stored in clear:
+    // bankRefOf holds it encrypted to bankKey, so only approved cashiers (who hold the private half) can read it to pay SPEI.
     mapping(bytes32 => address) public keyOwner;
-    mapping(address => string) public clabeOf;
+    mapping(address => string) public bankRefOf;
+    string public bankKey; // public encryption key of the approved-cashier network (P-256, base64), set by the reporter
+    uint256 public constant MAX_BANK_REF = 256;
     mapping(address => uint256) public mxnBalance; // simulated bank: credited on Paid
     mapping(address => uint256) public openReservations;
+
+    mapping(address => Profile) private profiles;
+    // Movement history: every transfer id an account took part in (sender, recipient or cashier), oldest first.
+    mapping(address => uint256[]) private movements;
 
     event CashierApproved(address indexed cashier, bool approved);
     event CashierRegistered(address indexed cashier, Kind kind, uint256 rate, uint256 maxAmount);
@@ -69,7 +90,8 @@ contract Remesa {
     event CollateralWithdrawn(address indexed cashier, uint256 amount);
     event QuoteUpdated(address indexed cashier, uint256 rate, uint256 maxAmount);
     event ActiveChanged(address indexed cashier, bool active);
-    event KeyRegistered(address indexed owner, string nickname, string clabe);
+    event KeyRegistered(address indexed owner, string nickname); // no bank data in public logs
+    event BankKeyUpdated(string bankKey);
     event Reserved(uint256 indexed id, address indexed sender, address indexed cashierUS, uint256 amountUSD, uint256 usdtAmount, uint256 expiresAt);
     event Created(uint256 indexed id, address indexed cashierUS, uint256 usdtAmount);
     event Assigned(uint256 indexed id, address indexed cashierMX, uint256 amountMXN, uint256 deadline);
@@ -80,6 +102,7 @@ contract Remesa {
     event Reassigned(uint256 indexed id, address indexed oldCashier, address indexed newCashier);
     event ReferenceRateUpdated(uint256 rate);
     event MaxSpreadUpdated(uint256 bps);
+    event ProfileUpdated(address indexed account, string username, string avatarCid);
 
     error NotReporter();
     error NotRegistered();
@@ -87,7 +110,6 @@ contract Remesa {
     error AlreadyRegistered();
     error InvalidAmount();
     error InvalidKey();
-    error KeyTaken();
     error UnknownKey();
     error TooManyReservations();
     error NoCashierAvailable();
@@ -97,6 +119,8 @@ contract Remesa {
     error TooEarly();
     error InsufficientFree();
     error TransferFailed();
+    error InvalidProfile();
+    error UsernameTaken();
 
     constructor(IERC20 token_, uint256 referenceRate_) {
         if (referenceRate_ == 0) revert InvalidAmount();
@@ -184,23 +208,69 @@ contract Remesa {
 
     // ---------- key registry ----------
 
-    function registerKey(string calldata nickname, string calldata clabe) external {
-        if (bytes(nickname).length == 0 || bytes(clabe).length != 18) revert InvalidKey();
-        _claim(nickname);
-        _claim(clabe);
-        clabeOf[msg.sender] = clabe;
-        emit KeyRegistered(msg.sender, nickname, clabe);
-    }
-
     function resolveKey(string calldata key) public view returns (address) {
         return keyOwner[keccak256(bytes(key))];
     }
 
-    function _claim(string calldata key) internal {
-        bytes32 h = keccak256(bytes(key));
+    /// The reporter publishes the cashier network's encryption key; apps encrypt CLABEs to it.
+    function setBankKey(string calldata key) external onlyReporter {
+        bankKey = key;
+        emit BankKeyUpdated(key);
+    }
+
+    // ---------- profiles ----------
+
+    /// One-signature sign-up (and later edits): profile + username as receiving key + optional encrypted bank data.
+    /// The username is the only public lookup key. Changing it frees the old one.
+    /// bankRef is the CLABE encrypted to bankKey by the app (never the CLABE itself); empty keeps the current one.
+    function setProfile(string calldata username, string calldata name, string calldata description, string calldata avatarCid, string calldata bankRef)
+        external
+    {
+        if (!_validUsername(username)) revert InvalidProfile();
+        if (bytes(name).length > MAX_NAME || bytes(description).length > MAX_DESCRIPTION || bytes(avatarCid).length > MAX_CID)
+            revert InvalidProfile();
+
+        bytes32 h = keccak256(bytes(username));
         address owner = keyOwner[h];
-        if (owner != address(0) && owner != msg.sender) revert KeyTaken();
+        if (owner != address(0) && owner != msg.sender) revert UsernameTaken();
+
+        Profile storage p = profiles[msg.sender];
+        bytes32 old = keccak256(bytes(p.username));
+        if (bytes(p.username).length != 0 && old != h) delete keyOwner[old];
         keyOwner[h] = msg.sender;
+
+        if (bytes(bankRef).length != 0) {
+            if (bytes(bankRef).length > MAX_BANK_REF) revert InvalidKey();
+            bankRefOf[msg.sender] = bankRef;
+            emit KeyRegistered(msg.sender, username);
+        }
+
+        p.username = username;
+        p.name = name;
+        p.description = description;
+        p.avatarCid = avatarCid;
+        emit ProfileUpdated(msg.sender, username, avatarCid);
+    }
+
+    /// Ids of every transfer this account took part in, oldest first. Each one is a ticket: read it with transfers(id).
+    function movementsOf(address account) external view returns (uint256[] memory) {
+        return movements[account];
+    }
+
+    function getProfile(address account) external view returns (Profile memory) {
+        return profiles[account];
+    }
+
+    /// 3-32 chars of a-z 0-9 _, first one a letter (so a username can never look like a CLABE).
+    function _validUsername(string calldata username) internal pure returns (bool) {
+        bytes memory b = bytes(username);
+        if (b.length < 3 || b.length > 32 || b[0] < 0x61 || b[0] > 0x7a) return false;
+        for (uint256 i = 1; i < b.length; i++) {
+            bytes1 ch = b[i];
+            bool ok = (ch >= 0x61 && ch <= 0x7a) || (ch >= 0x30 && ch <= 0x39) || ch == 0x5f;
+            if (!ok) return false;
+        }
+        return true;
     }
 
     // ---------- transfers ----------
@@ -234,8 +304,12 @@ contract Remesa {
         t.amountUSD = amountUSD;
         t.usdtAmount = usdt;
         t.deadline = uint64(block.timestamp + RESERVE_TTL);
+        t.createdAt = uint64(block.timestamp);
         t.status = Status.Reserved;
         openReservations[msg.sender]++;
+        movements[msg.sender].push(id);
+        if (recipient != msg.sender) movements[recipient].push(id);
+        movements[us].push(id);
         emit Reserved(id, msg.sender, us, amountUSD, usdt, t.deadline);
     }
 
@@ -333,6 +407,7 @@ contract Remesa {
         if (mx == address(0)) revert NoCashierAvailable();
         cashiers[mx].locked += t.usdtAmount;
         t.cashierMX = mx;
+        movements[mx].push(id);
         t.amountMXN = t.usdtAmount * rate / RATE_SCALE;
         t.deadline = uint64(block.timestamp + PAY_TTL);
         t.status = Status.Assigned;

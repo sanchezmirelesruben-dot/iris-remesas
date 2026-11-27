@@ -5,7 +5,7 @@ import { parseRemesaQr, QR_PREFIX, DEMO } from '../src/chain.js';
 
 test('parseRemesaQr: accepts only our prefix and a non-empty key', () => {
   assert.equal(parseRemesaQr(`${QR_PREFIX}${DEMO.nieta.nickname}`), 'maria');
-  assert.equal(parseRemesaQr(`${QR_PREFIX}${DEMO.nieta.clabe}`), DEMO.nieta.clabe);
+  assert.equal(parseRemesaQr(`${QR_PREFIX}maria_mx`), 'maria_mx'); // the QR carries the @username, never the CLABE
   assert.equal(parseRemesaQr('remesa:  '), null);
   assert.equal(parseRemesaQr('https://example.com'), null);
   assert.equal(parseRemesaQr(null), null);

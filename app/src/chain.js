@@ -17,9 +17,9 @@ export const TESTNET = {
 // Demo actors' parameters, used by setupDemo.
 export const DEMO = {
   referenceRate: 17_000_000n, // 17.00 MXN per USD; the reporter can update it with setReferenceRate
-  us: { rate: 995_000n, maxAmount: parseUnits('500', 18), collateral: parseUnits('2000', 18), bankInfo: 'Chelsea · Zelle: chelsea@remesa.demo' },
-  mx: { rate: 16_830_000n, maxAmount: parseUnits('500', 18), collateral: parseUnits('2000', 18), bankInfo: 'Rubén · Banco MX (SPEI)' },
-  nieta: { nickname: 'maria', clabe: '012180001234567897' },
+  us: { rate: 995_000n, maxAmount: parseUnits('2000', 18), collateral: parseUnits('5000', 18), bankInfo: 'Chelsea · Zelle: chelsea@remesa.demo' },
+  mx: { rate: 16_830_000n, maxAmount: parseUnits('2000', 18), collateral: parseUnits('5000', 18), bankInfo: 'Rubén · Banco MX (SPEI)' },
+  nieta: { nickname: 'maria', name: 'María', clabe: '012180001234567899' },
 };
 
 export function connect(cfg) {
@@ -72,7 +72,7 @@ export function errorText(e) {
 }
 
 const CASHIER_FIELDS = ['kind', 'registered', 'active', 'rate', 'maxAmount', 'collateral', 'locked', 'withdrawAmount', 'withdrawAt', 'successCount', 'failCount', 'bankInfo'];
-const TRANSFER_FIELDS = ['sender', 'recipient', 'cashierUS', 'cashierMX', 'amountUSD', 'usdtAmount', 'amountMXN', 'deadline', 'paidAt', 'status', 'folio'];
+const TRANSFER_FIELDS = ['sender', 'recipient', 'cashierUS', 'cashierMX', 'amountUSD', 'usdtAmount', 'amountMXN', 'deadline', 'paidAt', 'createdAt', 'status', 'folio'];
 const zip = (fields, values) => Object.fromEntries(fields.map((f, i) => [f, values[i]]));
 
 export async function getCashier(c, address) {
@@ -89,24 +89,126 @@ export const quote = async (c, amountUSD) => {
   return { us, mx, usdtAmount, amountMXN };
 };
 export const resolveKey = (c, key) => read(c, 'resolveKey', [key]);
-export const clabeOf = (c, address) => read(c, 'clabeOf', [address]);
+
+/// Profile of an address ({ username, name, description, avatarCid }); empty strings if it has none.
+export const getProfile = (c, address) => read(c, 'getProfile', [address]);
+// Usernames live in the same key registry as aliases and CLABEs.
+export const resolveUsername = resolveKey;
+
+/// What the user types -> a valid-looking username: "María López" -> "maria_lopez".
+export const normalizeUsername = (s) =>
+  s
+    .normalize('NFD')
+    .replace(/[̀-ͯ]/g, '')
+    .toLowerCase()
+    .replace(/[\s-]+/g, '_')
+    .replace(/[^a-z0-9_]/g, '')
+    .slice(0, 32);
+
+/// Same rule as Remesa._validUsername. Returns the problem in plain Spanish, or null if valid.
+export function usernameProblem(u) {
+  if (u.length < 3) return 'Mínimo 3 caracteres';
+  if (!/^[a-z]/.test(u)) return 'Debe empezar con una letra';
+  if (!/^[a-z][a-z0-9_]{2,31}$/.test(u)) return 'Solo letras, números y _';
+  return null;
+}
+
+/// CLABE check digit: weights 3,7,1 over the first 17 digits (Banxico standard).
+export function clabeValid(clabe) {
+  if (!/^\d{18}$/.test(clabe)) return false;
+  const w = [3, 7, 1];
+  let sum = 0;
+  for (let i = 0; i < 17; i++) sum += (Number(clabe[i]) * w[i % 3]) % 10;
+  return (10 - (sum % 10)) % 10 === Number(clabe[17]);
+}
+
+// First 3 digits of a CLABE = bank. Only the most common ones; unknown codes just show no name.
+const BANKS = {
+  '002': 'Banamex', '012': 'BBVA', '014': 'Santander', '021': 'HSBC', '030': 'BanBajío', '036': 'Inbursa',
+  '044': 'Scotiabank', '058': 'Banregio', '072': 'Banorte', '127': 'Banco Azteca', '137': 'BanCoppel',
+  '638': 'Nu México', '646': 'STP', '722': 'Mercado Pago',
+};
+export const bankOf = (clabe) => BANKS[clabe.slice(0, 3)] ?? null;
+
+/// "María López" -> "ML", "maria_mx" -> "MA". For the avatar while there is no photo.
+export const initials = (profile) => {
+  const words = (profile?.name || profile?.username || '?').replace(/_/g, ' ').trim().split(/\s+/);
+  return (words.length > 1 ? words[0][0] + words[1][0] : words[0].slice(0, 2)).toUpperCase();
+};
+/// "@maria" when the address has a profile, else a short address like "0x32cf…2c1a".
+export const displayName = (profile, address) =>
+  profile?.username ? `@${profile.username}` : `${address.slice(0, 6)}…${address.slice(-4)}`;
+export const bankRefOf = (c, address) => read(c, 'bankRefOf', [address]);
+export const bankKey = (c) => read(c, 'bankKey');
+
+// ---------- privacy: the CLABE is encrypted before it touches the chain ----------
+// ECDH P-256 + AES-GCM with WebCrypto (browsers and Node 22+). The recipient's app encrypts the CLABE to the
+// cashier network's public key (Remesa.bankKey); only cashiers holding the private key (cfg.keys.bank) can read it.
+// Blob: "v1.<ephemeral public key>.<iv>.<ciphertext>", base64 parts, ~160 chars (contract limit 256).
+const subtle = globalThis.crypto.subtle;
+const ECDH = { name: 'ECDH', namedCurve: 'P-256' };
+const b64 = (buf) => btoa(String.fromCharCode(...new Uint8Array(buf)));
+const unb64 = (s) => Uint8Array.from(atob(s), (ch) => ch.charCodeAt(0));
+const aesKey = (priv, pub) => subtle.deriveKey({ name: 'ECDH', public: pub }, priv, { name: 'AES-GCM', length: 256 }, false, ['encrypt', 'decrypt']);
+
+/// New key pair for the cashier network: { pub } goes on-chain with setBankKey, { priv } stays with the cashiers.
+export async function makeBankKeys() {
+  const kp = await subtle.generateKey(ECDH, true, ['deriveKey']);
+  return { pub: b64(await subtle.exportKey('raw', kp.publicKey)), priv: JSON.stringify(await subtle.exportKey('jwk', kp.privateKey)) };
+}
+
+export async function sealClabe(clabe, bankPub) {
+  if (!bankPub) throw new Error('NoBankKey');
+  const pub = await subtle.importKey('raw', unb64(bankPub), ECDH, false, []);
+  const eph = await subtle.generateKey(ECDH, true, ['deriveKey']);
+  const iv = globalThis.crypto.getRandomValues(new Uint8Array(12));
+  const ct = await subtle.encrypt({ name: 'AES-GCM', iv }, await aesKey(eph.privateKey, pub), new TextEncoder().encode(clabe));
+  return ['v1', b64(await subtle.exportKey('raw', eph.publicKey)), b64(iv), b64(ct)].join('.');
+}
+
+// Cache per (key, blob): a result decrypted with one key must never be returned for another key.
+const opened = new Map();
+/// CLABE from an encrypted blob, or null if this device has no cashier key (or the blob is not ours).
+export async function openClabe(blob, bankPriv) {
+  if (!blob || !bankPriv) return null;
+  const cacheKey = `${bankPriv}|${blob}`;
+  if (opened.has(cacheKey)) return opened.get(cacheKey);
+  try {
+    const [v, ephB64, ivB64, ctB64] = blob.split('.');
+    if (v !== 'v1') return null;
+    const priv = await subtle.importKey('jwk', JSON.parse(bankPriv), ECDH, false, ['deriveKey']);
+    const eph = await subtle.importKey('raw', unb64(ephB64), ECDH, false, []);
+    const pt = await subtle.decrypt({ name: 'AES-GCM', iv: unb64(ivB64) }, await aesKey(priv, eph), unb64(ctB64));
+    const clabe = new TextDecoder().decode(pt);
+    opened.set(cacheKey, clabe);
+    return clabe;
+  } catch {
+    return null;
+  }
+}
 
 /// Everything the three screens need, in one poll.
 export async function readState(c, { lastN = 10 } = {}) {
-  const [referenceRate, maxSpreadBps, nextId, mxnBalance, clabe, us, mx, block] = await Promise.all([
+  const [referenceRate, maxSpreadBps, nextId, mxnBalance, bankRef, us, mx, block] = await Promise.all([
     read(c, 'referenceRate'),
     read(c, 'maxSpreadBps'),
     read(c, 'nextId'),
     read(c, 'mxnBalance', [c.addr.nieta]),
-    read(c, 'clabeOf', [c.addr.nieta]),
+    read(c, 'bankRefOf', [c.addr.nieta]),
     getCashier(c, c.addr.cajeroUS),
     getCashier(c, c.addr.cajeroMX),
     c.pub.getBlock(),
   ]);
   const ids = [];
   for (let i = nextId; i > 0n && ids.length < lastN; i--) ids.push(i);
-  const transfers = await Promise.all(ids.map((id) => getTransfer(c, id)));
-  return { referenceRate, maxSpreadBps, nextId, mxnBalance, clabe, us, mx, transfers, now: block.timestamp };
+  const [transfers, profileList] = await Promise.all([
+    Promise.all(ids.map((id) => getTransfer(c, id))),
+    Promise.all(ROLES.map((r) => getProfile(c, c.addr[r]))),
+  ]);
+  const profiles = Object.fromEntries(ROLES.map((r, i) => [r, profileList[i]]));
+  // hasBank: the recipient registered bank data. clabe: readable only on a device with the cashier key.
+  const clabe = (await openClabe(bankRef, c.cfg.keys?.bank)) ?? '';
+  return { referenceRate, maxSpreadBps, nextId, mxnBalance, hasBank: !!bankRef, bankRef, clabe, us, mx, transfers, profiles, now: block.timestamp };
 }
 
 export async function readBalances(c) {
@@ -175,9 +277,17 @@ export async function setupDemo(c, log = console.log) {
       await send(c, role, 'remesa', 'depositCollateral', [missing]);
     }
   }
+  // Cashier network key: the public half goes on-chain, the private half stays in this demo's config (cashiers only).
+  if (!(await bankKey(c)) || !c.cfg.keys.bank) {
+    log('Publicando la llave de cifrado de los cajeros…');
+    const k = await makeBankKeys();
+    await send(c, 'abuelita', 'remesa', 'setBankKey', [k.pub]);
+    c.cfg.keys.bank = k.priv;
+  }
   if ((await resolveKey(c, DEMO.nieta.nickname)) !== c.addr.nieta) {
-    log('Registrando la clave de la nieta…');
-    await send(c, 'nieta', 'remesa', 'registerKey', [DEMO.nieta.nickname, DEMO.nieta.clabe]);
+    log('Registrando a la nieta (CLABE cifrada)…');
+    const ref = await sealClabe(DEMO.nieta.clabe, await bankKey(c));
+    await send(c, 'nieta', 'remesa', 'setProfile', [DEMO.nieta.nickname, DEMO.nieta.name, '', '', ref]);
   }
   log('Demo lista ✔');
 }
@@ -219,3 +329,53 @@ export const fmtUSD = (v) => Number(formatUnits(v, 18)).toLocaleString('en-US', 
 export const fmtMXN = (v) => Number(formatUnits(v, 18)).toLocaleString('es-MX', { style: 'currency', currency: 'MXN' }) + ' MXN';
 export const fmtRate = (v) => (Number(v) / Number(RATE_SCALE)).toFixed(4);
 export { parseUnits, formatUnits };
+
+/// Cashier changes the max amount per transfer. The contract only matches cashiers whose collateral covers
+/// their max, so if it falls short we top it up first (demo: MockUSD is minted; production: real stablecoins).
+export async function setCashierMax(c, role, newMax, log = console.log) {
+  const k = await getCashier(c, c.addr[role]);
+  if (k.collateral < newMax) {
+    const missing = newMax - k.collateral;
+    log(`Agregando ${formatUnits(missing, 18)} de garantía…`);
+    await send(c, role, 'usd', 'mint', [c.addr[role], missing]);
+    await send(c, role, 'usd', 'approve', [c.cfg.remesa, missing]);
+    await send(c, role, 'remesa', 'depositCollateral', [missing]);
+  }
+  log('Publicando el nuevo máximo…');
+  return send(c, role, 'remesa', 'setQuote', [k.rate, newMax]);
+}
+
+/// Movement history of an address, newest first, as full transfers (each one is a ticket).
+export async function getMovements(c, address, { limit = 50 } = {}) {
+  const ids = await read(c, 'movementsOf', [address]);
+  const recent = [...new Set(ids)].reverse().slice(0, limit); // a reassigned MX cashier may appear twice
+  return Promise.all(recent.map((id) => getTransfer(c, id)));
+}
+
+// Every on-chain step of a transfer, in order, with the event that proves it.
+export const TICKET_STEPS = [
+  ['Reserved', 'Reservado'],
+  ['Created', 'Zelle confirmado'],
+  ['Assigned', 'Cajero MX asignado'],
+  ['Paid', 'SPEI enviado'],
+  ['Confirmed', 'Recibido'],
+  ['Disputed', 'En disputa'],
+  ['Expired', 'Caducado'],
+];
+
+/// Ticket = the transfer + the block, time and tx hash of each step. Read from events, so it is the public record.
+export async function getTicket(c, id) {
+  const t = await getTransfer(c, id);
+  const latest = await c.pub.getBlockNumber();
+  const fromBlock = latest > 50_000n ? latest - 50_000n : 0n;
+  const logs = await c.pub.getContractEvents({ address: c.cfg.remesa, abi: Remesa.abi, args: { id }, fromBlock });
+  const blocks = new Map();
+  for (const l of logs) if (!blocks.has(l.blockNumber)) blocks.set(l.blockNumber, c.pub.getBlock({ blockNumber: l.blockNumber }));
+  const steps = [];
+  for (const l of logs) {
+    if (!TICKET_STEPS.some(([e]) => e === l.eventName) && l.eventName !== 'Reassigned') continue;
+    const b = await blocks.get(l.blockNumber);
+    steps.push({ event: l.eventName, txHash: l.transactionHash, block: l.blockNumber, time: Number(b.timestamp) });
+  }
+  return { ...t, steps };
+}

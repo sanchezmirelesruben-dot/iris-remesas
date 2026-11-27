@@ -69,7 +69,9 @@ test('happy path: 100 USD -> MXN with the right decimals and collateral moves', 
 });
 
 test('reservation expires and unlocks the US cashier', async () => {
-  await send(c, 'abuelita', 'remesa', 'reserve', ['012180001234567897', usd('50')]); // CLABE also resolves
+  // Privacy: a CLABE is never a lookup key, so nobody can link a bank account to a wallet.
+  assert.equal(await revertName(send(c, 'abuelita', 'remesa', 'reserve', [DEMO.nieta.clabe, usd('50')])), 'UnknownKey');
+  await send(c, 'abuelita', 'remesa', 'reserve', [DEMO.nieta.nickname, usd('50')]);
   const id = (await readState(c)).nextId;
   assert.equal(await revertName(send(c, 'abuelita', 'remesa', 'expireReservation', [id])), 'TooEarly');
   await skip(16 * 60);
@@ -121,4 +123,27 @@ test('cashier approval: only the reporter approves, unapproved cannot register, 
   assert.equal((await quote(c, usd('10'))).mx, spare.addr.cajeroMX);
   await send(c, 'abuelita', 'remesa', 'approveCashier', [c.addr.cajeroMX, true]);
   assert.equal((await quote(c, usd('10'))).mx, c.addr.cajeroMX);
+});
+
+test('movement history and tickets: every party sees the transfer, with each step proven by an event', async () => {
+  const { getMovements, getTicket } = await import('../src/chain.js');
+  // Earlier tests leave abuelita at the open-reservation limit: let those reservations expire first.
+  await skip(16 * 60);
+  for (const t of (await readState(c, { lastN: 50 })).transfers)
+    if (t.statusName === 'Reserved') await send(c, 'abuelita', 'remesa', 'expireReservation', [t.id]);
+  await send(c, 'abuelita', 'remesa', 'reserve', ['maria', usd('20')]);
+  const id = (await readState(c)).nextId;
+  await send(c, 'cajeroUS', 'remesa', 'createTransfer', [id]);
+  await send(c, 'cajeroMX', 'remesa', 'markPaid', [id, 'SIM20261107000000000009']);
+  await send(c, 'nieta', 'remesa', 'confirm', [id]);
+
+  for (const role of ['abuelita', 'nieta', 'cajeroUS', 'cajeroMX']) {
+    const list = await getMovements(c, c.addr[role]);
+    assert.equal(list[0].id, id, `${role} sees the newest transfer first`);
+  }
+  const t = await getTicket(c, id);
+  assert.equal(t.statusName, 'Confirmed');
+  assert.ok(t.createdAt > 0n);
+  assert.deepEqual(t.steps.map((s) => s.event), ['Reserved', 'Created', 'Assigned', 'Paid', 'Confirmed']);
+  assert.ok(t.steps.every((s) => /^0x[0-9a-f]{64}$/.test(s.txHash) && s.time > 0));
 });

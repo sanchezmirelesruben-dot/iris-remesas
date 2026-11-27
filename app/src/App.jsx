@@ -1,9 +1,11 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import QRCode from 'qrcode';
 import jsQR from 'jsqr';
-import { getAddress } from 'viem';
+import { getAddress, zeroAddress as ZERO } from 'viem';
 import { generatePrivateKey } from 'viem/accounts';
 import * as ch from './chain.js';
+import * as photo from './photo.js';
+import { RECONNECT_CODES } from './permissions.js';
 
 // ---------- config: local chain (npm run demo) or Polkadot testnet ----------
 
@@ -60,9 +62,28 @@ const ERROR_ES = {
   InsufficientFree: 'No hay garantía libre suficiente.',
   NotApproved: 'Esta cuenta no está aprobada como cajero.',
   NotReporter: 'Solo la cuenta que desplegó el contrato puede hacer esto.',
+  UsernameTaken: 'Ese nombre de usuario ya está ocupado.',
+  InvalidProfile: 'Revisa tu usuario: 3 a 32 letras, números o _, empezando con letra.',
+  InvalidKey: 'Los datos bancarios cifrados no son válidos.',
+  NoBankKey: 'El operador aún no publica la llave de cifrado. Abre ⚙ → Preparar la demo.',
+  BulletinNotAllowed: 'La Polkadot App no dio permiso para guardar tu foto. Puedes intentarlo de nuevo o seguir sin foto.',
+  BulletinUnavailable: 'No se pudo conectar con Bulletin para guardar tu foto.',
+  PhotoUnreadable: 'No se pudo leer esa imagen. Prueba con otra foto (JPG o PNG).',
+  // Polkadot App permissions (permissions.js)
+  HostConnectRejected: 'No aceptaste conectar tu cuenta. Iris la necesita para enviar o recibir; no ve tus llaves ni tu saldo. Toca de nuevo para reintentar.',
+  HostSignedOut: 'Tu Polkadot App no tiene una sesión iniciada. Inicia sesión en la app y vuelve a entrar.',
+  HostNoAccount: 'No encontramos tu cuenta en la Polkadot App. Crea o abre tu cuenta y vuelve a intentarlo.',
+  GasRejected: 'No aceptaste el permiso de gas. Sin él la red no puede procesar tus movimientos. Toca de nuevo para reintentar.',
+  SignRejected: 'Cancelaste la firma. No se movió nada de dinero; puedes intentarlo de nuevo.',
+  SignFailed: 'La Polkadot App no pudo firmar. No se movió nada de dinero; intenta de nuevo.',
+  HostTimeout: 'La Polkadot App tardó demasiado en responder. Revisa si quedó un aviso abierto y vuelve a intentarlo.',
+  HostDisconnected: 'Se perdió la conexión con la Polkadot App. Vuelve a entrar para reconectar.',
+  AllowanceExpired: 'Tu permiso de la Polkadot App venció. Vuelve a entrar para pedirlo de nuevo.',
 };
 
 const ROLE_ES = { abuelita: 'Abuelita (EE. UU.)', cajeroUS: 'Chelsea · cajera US', cajeroMX: 'Rubén · cajero MX', nieta: 'Nieta (México)' };
+// Home screen switch: just the country of each account.
+const HOME_ROLE_ES = { abuelita: 'EE. UU.', nieta: 'México' };
 const STATUS_ES = {
   Reserved: 'Reservado',
   Assigned: 'Asignado a cajero MX',
@@ -71,6 +92,12 @@ const STATUS_ES = {
   Disputed: 'En disputa (congelado)',
   Expired: 'Caducado',
 };
+
+// The user's own CLABE, for their screens only. On-chain it is encrypted (only cashiers can read it), so the app
+// keeps a copy on this device when the user types it; the demo browser can also decrypt it with the cashier key.
+const myClabeKey = (address) => `remesa.myclabe.${address}`;
+const myClabe = (ctx, role) => (role === 'nieta' && ctx.state.clabe) || LS.get(myClabeKey(ctx.c.addr[role])) || '';
+const maskClabe = (clabe) => `CLABE •••• ${clabe.slice(-4)}${ch.bankOf(clabe) ? ` · ${ch.bankOf(clabe)}` : ''}`;
 
 const short = (a) => (a ? `${a.slice(0, 6)}…${a.slice(-4)}` : '');
 const mmss = (s) => (s <= 0 ? '00:00' : `${String(Math.floor(s / 60)).padStart(2, '0')}:${String(Math.floor(s % 60)).padStart(2, '0')}`);
@@ -86,9 +113,153 @@ const parseAmount = (s) => {
 
 // ---------- app shell ----------
 
+// Customer navigation, like a banking app: [route, label, short label for the phone bar, icon].
+const TABS = [
+  ['inicio', 'Inicio', 'Inicio', 'home'],
+  ['enviar', 'Enviar', 'Enviar', 'send'],
+  ['recibido', 'Recibir', 'Recibir', 'receive'],
+  ['movimientos', 'Movimientos', 'Movs.', 'list'],
+  ['perfil', 'Perfil', 'Perfil', 'user'],
+];
+// Operator screens (demo split, cashiers, setup) live in the ⚙ menu, out of the customer's way.
+const OPS = [
+  ['demo', 'Demo en pantalla dividida'],
+  ['cajeroUS', 'Cajera US (Zelle)'],
+  ['cajeroMX', 'Cajero MX (SPEI)'],
+  ['preparar', 'Preparar la demo'],
+];
+const PAGES = new Set([...TABS.map(([k]) => k), ...OPS.map(([k]) => k), 'contactos', 'avisos', 'ayuda']);
+// Recipient picked on the home screen ("Envía de nuevo"); Enviar reads it once when it opens.
+let pendingRecipient = null;
+// Account chosen on the start menu ("Enviar dinero" -> EE. UU., "Recibir dinero" -> México).
+let homeRole = 'abuelita';
+// Polkadot App: which demo role each screen signs as, and back. "enviar/perfil" keeps the role of "enviar".
+const HOST_ROLE_OF = { enviar: 'abuelita', recibido: 'nieta' };
+const HOST_PAGE = { abuelita: 'enviar', nieta: 'recibido' };
+
+// ---------- navigation history (back button and phone back gesture) ----------
+// Every history entry of this visit is tagged with its position (idx). Entry 0 is a guard placed before the first
+// screen: when the phone's back gesture reaches it, we stay in the app and ask "¿Salir de la app?" instead of leaving
+// silently. Links and location.hash create untagged entries, which get the next idx.
+const NAV_KEY = 'iris.nav';
+let navDir = 'fwd';
+const navTag = (idx, extra) => ({ iris: 1, idx, ...extra });
+
+function useAppHistory(setRoute, onBackAtStart) {
+  const pos = useRef(1);
+  const first = useRef(location.hash.slice(1)); // route of the first screen (idx 1), to return to it from the guard
+  const onStart = useRef(onBackAtStart);
+  onStart.current = onBackAtStart;
+
+  useEffect(() => {
+    const here = () => location.hash.slice(1);
+    const saveIdx = () => {
+      try {
+        sessionStorage.setItem(NAV_KEY, String(pos.current));
+      } catch {}
+    };
+    if (history.state?.iris && !history.state.guard) {
+      pos.current = history.state.idx; // reload: keep the position we had
+    } else {
+      // Fresh visit: guard at idx 0, then the first screen at idx 1 (same URL).
+      history.replaceState(navTag(0, { guard: true }), '');
+      history.pushState(navTag(1), '', location.href);
+      pos.current = 1;
+    }
+    saveIdx();
+
+    const sync = () => {
+      const st = history.state;
+      if (st?.iris && st.guard) {
+        // Backed out of the first screen: return to it and offer to exit.
+        history.pushState(navTag(1), '', `#${first.current}`);
+        pos.current = 1;
+        onStart.current();
+      } else if (st?.iris) {
+        navDir = st.idx < pos.current ? 'back' : 'fwd';
+        pos.current = st.idx; // back/forward inside the app
+        if (pos.current === 1) first.current = here();
+      } else {
+        navDir = 'fwd';
+        pos.current += 1; // new screen opened by a link
+        history.replaceState(navTag(pos.current), '');
+      }
+      saveIdx();
+      setRoute(here());
+    };
+    addEventListener('popstate', sync);
+    addEventListener('hashchange', sync);
+    return () => {
+      removeEventListener('popstate', sync);
+      removeEventListener('hashchange', sync);
+    };
+  }, [setRoute]);
+
+  return {
+    canGoBack: () => pos.current > 1,
+    /// Show another screen in place of the current one (no new history entry).
+    replace: (r) => {
+      history.replaceState(navTag(pos.current), '', `#${r}`);
+      if (pos.current === 1) first.current = r;
+      setRoute(r);
+    },
+    /// Leave the app: try to close the window, else step back past the guard (to wherever the user came from).
+    leave: () => {
+      try {
+        window.close();
+      } catch {}
+      setTimeout(() => history.go(-(pos.current + 1)), 60);
+    },
+  };
+}
+
+/// "¿Salir de la app?" bottom sheet, shown by the back button on the first screen or by "Salir de la app".
+function ExitDialog({ onExit, onStay }) {
+  useEffect(() => {
+    const onKey = (e) => e.key === 'Escape' && onStay();
+    addEventListener('keydown', onKey);
+    return () => removeEventListener('keydown', onKey);
+  }, [onStay]);
+  return (
+    <div className="sheet-backdrop" onClick={onStay}>
+      <div className="sheet" role="alertdialog" aria-modal="true" aria-labelledby="exit-title" onClick={(e) => e.stopPropagation()}>
+        <span className="sheet-handle" aria-hidden="true" />
+        <img src={`${import.meta.env.BASE_URL}iris-mark.png`} alt="" className="sheet-mark" />
+        <h2 id="exit-title">¿Salir de Iris?</h2>
+        <p className="muted">Tus envíos y movimientos quedan guardados en la blockchain. Puedes volver cuando quieras.</p>
+        <div className="sheet-actions">
+          <button type="button" className="danger-solid" onClick={onExit}>
+            Salir de la app
+          </button>
+          <button type="button" autoFocus onClick={onStay}>
+            Quedarme
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+/// Shown after "Salir" when the browser does not let a page close itself (only script-opened windows can).
+function Goodbye({ onBack }) {
+  return (
+    <div className="goodbye">
+      <img src={`${import.meta.env.BASE_URL}iris-mark.png`} alt="" className="welcome-mark" />
+      <h1>Saliste de Iris</h1>
+      <p className="muted">Tu sesión se cerró en este dispositivo. Ya puedes cerrar esta ventana.</p>
+      <button type="button" className="primary" onClick={onBack}>
+        Volver a entrar
+      </button>
+    </div>
+  );
+}
+
 export default function App() {
   const [cfg, setCfg] = useState(null);
-  const [route, setRoute] = useState(location.hash.slice(1) || 'demo');
+  const [route, setRoute] = useState(location.hash.slice(1));
+  const [exitAsk, setExitAsk] = useState(false);
+  const [exited, setExited] = useState(false);
+  const nav = useAppHistory(setRoute, () => setExitAsk(true));
   const [state, setState] = useState(null);
   const [readError, setReadError] = useState(null);
   const [busy, setBusy] = useState(null);
@@ -96,7 +267,8 @@ export default function App() {
   const [tick, setTick] = useState(0);
   const [clock, setClock] = useState(Date.now() / 1000);
   const offset = useRef(-Infinity);
-  // undefined: checking; null: normal browser (demo keys); {}: inside the Polkadot App, no role yet; {role, h}: connected.
+  // undefined: checking; null: normal browser (demo keys); { conns: { role: { h, hostSend } } }: inside the Polkadot App.
+  // Connections are kept per role, so going back to the home screen and in again does not ask for permissions twice.
   const [host, setHost] = useState(undefined);
 
   useEffect(() => {
@@ -104,27 +276,25 @@ export default function App() {
     // Loaded on demand so a broken SDK never takes down the browser demo.
     import('./host.js')
       .then((m) => m.inHost())
-      .then((inside) => setHost(inside ? {} : null))
+      .then((inside) => setHost(inside ? { conns: {} } : null))
       .catch(() => setHost(null));
-    const onHash = () => setRoute(location.hash.slice(1) || 'demo');
-    addEventListener('hashchange', onHash);
     const t = setInterval(() => setClock(Date.now() / 1000), 1000);
-    return () => {
-      removeEventListener('hashchange', onHash);
-      clearInterval(t);
-    };
+    return () => clearInterval(t);
   }, []);
 
   const ready = !!(cfg?.usd && cfg?.remesa);
+  // Inside the Polkadot App the screen decides the role: #enviar -> abuelita, #recibido -> nieta, anything else -> home.
+  const hostRole = host ? HOST_ROLE_OF[route.split('/')[0]] : undefined;
+  const active = hostRole && host.conns[hostRole];
   const c = useMemo(() => {
     if (!cfg) return null;
     const base = ch.connect(cfg);
-    if (!host?.h) return base;
+    if (!active) return base;
     // The connected role is the phone's Product account; the other roles keep their demo keys.
-    const { role, h, hostSend } = host;
+    const { h, hostSend } = active;
     // The SDK gives a lowercase h160; viem reads checksummed addresses, and the screens compare them with ===.
-    return { ...base, addr: { ...base.addr, [role]: getAddress(h.me.h160Address) }, host: { [role]: (fn, args) => hostSend(h, fn, args) } };
-  }, [cfg, host]);
+    return { ...base, addr: { ...base.addr, [hostRole]: getAddress(h.me.h160Address) }, host: { [hostRole]: (fn, args) => hostSend(h, fn, args) } };
+  }, [cfg, hostRole, active]);
   const refresh = useCallback(() => setTick((t) => t + 1), []);
 
   // The screens react to on-chain state changes; one poll feeds all of them.
@@ -161,6 +331,9 @@ export default function App() {
     } catch (e) {
       const name = ch.errorText(e);
       setToast(ERROR_ES[name] ?? name);
+      // The Polkadot App link is gone (disconnected, signed out, permission expired): back to the entry screen,
+      // where tapping an option connects again and asks only for what is missing.
+      if (host && RECONNECT_CODES.has(name)) setHost({ conns: {} });
     } finally {
       setBusy(null);
       refresh();
@@ -169,18 +342,56 @@ export default function App() {
 
   if (!cfg || host === undefined) return <div className="loading"><Loader big label="Cargando…" /></div>;
 
+  // Start menu: the welcome screen (inside the Polkadot App it is the screen before connecting).
+  const start = host ? '' : 'bienvenida';
+  const go = (r) => {
+    location.hash = r;
+  };
+  // Back = the previous screen of this visit. With nothing before, go to the start menu; at the start menu, offer to exit.
+  const goBack = () => {
+    if (nav.canGoBack()) return history.back();
+    const atStart = host ? !active : route === '' || route === 'bienvenida';
+    if (atStart) return setExitAsk(true);
+    nav.replace(start);
+  };
+  const exitApp = () => {
+    setExitAsk(false);
+    setExited(true);
+    if (host) setHost({ conns: {} }); // forget this session's Polkadot App connections
+    nav.leave();
+  };
+  const reenter = () => {
+    setExited(false);
+    nav.replace(start);
+  };
+  const exitLayer = (
+    <>
+      {exitAsk && <ExitDialog onExit={exitApp} onStay={() => setExitAsk(false)} />}
+      {exited && <Goodbye onBack={reenter} />}
+    </>
+  );
+
   const connectRole = (role) =>
     run('Conectando con la Polkadot App', async () => {
-      const m = await import('./host.js');
-      const h = await m.connectHost(cfg.remesa, role);
-      setHost({ role, h, hostSend: m.hostSend });
+      if (!host.conns[role]) {
+        const m = await import('./host.js');
+        const h = await m.connectHost(cfg.remesa, role);
+        setHost((prev) => ({ conns: { ...prev.conns, [role]: { h, hostSend: m.hostSend } } }));
+      }
+      go(HOST_PAGE[role]);
     });
 
-  if (host && !host.h)
+  if (host && !active)
     return (
       <div className="app">
-        {toast && <div className="bar error">⚠ {toast}</div>}
-        <HostHome busy={busy} ready={ready} onPick={connectRole} onDemo={() => setHost(null)} />
+        {toast && (
+          <div className="bar error with-icon">
+            <Icon name="alert" size={18} /> {toast}
+          </div>
+        )}
+        {busy && <BusyOverlay title={busy} hint="Acepta los permisos que te pida la Polkadot App." />}
+        {exitLayer}
+        <HostHome state={state} busy={busy} ready={ready} onPick={connectRole} onDemo={() => setHost(null)} onExit={() => setExitAsk(true)} />
       </div>
     );
 
@@ -195,42 +406,98 @@ export default function App() {
     refresh,
     txUrl: (h) => (cfg.explorer ? `${cfg.explorer}/tx/${h}` : null),
   };
-  const hostPage = host?.h && (host.role === 'abuelita' ? 'enviar' : 'recibido');
+  const hostPage = active ? route : null;
+  // Browser: the app opens on the start menu (welcome). Picking an account goes to its home dashboard.
+  if (!host && ready && (route === '' || route === 'bienvenida'))
+    return (
+      <div className="app">
+        {exitLayer}
+        <HostHome
+          state={state}
+          busy={busy}
+          ready={ready}
+          onPick={(role) => {
+            homeRole = role;
+            go('inicio');
+          }}
+          onExit={() => setExitAsk(true)}
+          onOps={() => go('demo')}
+        />
+      </div>
+    );
   if (hostPage && !state) return <div className="loading">{readError ? `Sin conexión con la red: ${readError}` : <Loader big label="Cargando…" />}</div>;
-  const page = hostPage || (!ready || !state ? 'preparar' : route);
+  // Browser routes: "inicio", "enviar", "movimientos/12".
+  // Polkadot App routes start with the role: "enviar" (home), "enviar/accion" (send form), "enviar/movimientos/12".
+  const parts = route.split('/');
+  const [base, section, detail] = hostPage ? parts : [parts[0], parts[0], parts[1]];
+  const page = hostPage
+    ? section === undefined
+      ? 'inicio'
+      : section === 'accion'
+        ? base
+        : section
+    : !ready || !state
+      ? 'preparar'
+      : PAGES.has(base)
+        ? base
+        : 'inicio';
+  const canBack = !!hostPage || (ready && !!state);
+  // Where links point: "#movimientos" in the browser, "#enviar/movimientos" in the Polkadot App.
+  const link = (s) => {
+    if (!hostPage) return s;
+    if (s === 'inicio') return base;
+    if (s === 'enviar' || s === 'recibido') return `${base}/accion`;
+    return `${base}/${s}`;
+  };
+  const sectionPath = link;
 
-  const tabs = hostPage ? [] : [
-    ['demo', 'Demo'],
-    ['enviar', 'Remitente'],
-    ['cajeroUS', 'Cajera US'],
-    ['cajeroMX', 'Cajero MX'],
-    ['recibido', 'Receptor'],
-    ['preparar', 'Preparar'],
-  ];
+  const action = base === 'enviar' ? ['Enviar', 'send'] : ['Recibir', 'receive'];
+  const tabs = hostPage
+    ? [
+        [base, 'Inicio', 'Inicio', 'home'],
+        [`${base}/accion`, action[0], action[0], action[1]],
+        [`${base}/movimientos`, 'Movimientos', 'Movs.', 'list'],
+        [`${base}/perfil`, 'Perfil', 'Perfil', 'user'],
+      ]
+    : TABS;
+  const navKey = hostPage ? (section ? `${base}/${section}` : base) : page;
+  const viewRoles = hostPage ? [hostRole] : ch.ROLES;
+  const homeRoles = hostPage ? [hostRole] : ['abuelita', 'nieta'];
+  const mainCls = `single slide-${navDir}`;
 
   return (
-    <div className="app">
+    <div className={`app${tabs.length ? ' has-tabs' : ''}`}>
       <header className="top">
-        <div className="brand">
+        {canBack && (
+          <button className="back" onClick={goBack} aria-label="Regresar" title="Regresar">
+            ‹
+          </button>
+        )}
+        <a className="brand" href={`#${start}`} title="Menú de inicio" aria-label="Iris: ir al menú de inicio">
+          <img className="brand-mark" src={`${import.meta.env.BASE_URL}iris-mark.png`} alt="" />
           Iris <span className="tag">remesas</span>
-        </div>
+        </a>
         <nav>
-          {tabs.map(([k, label]) => (
-            <a key={k} href={`#${k}`} className={page === k ? 'on' : ''}>
-              {label}
+          {tabs.map(([k, label, shortLabel, icon]) => (
+            <a key={k} href={`#${k}`} className={navKey === k ? 'on' : ''} aria-label={label} aria-current={navKey === k ? 'page' : undefined}>
+              <Icon name={icon} />
+              <span className="long">{label}</span>
+              <span className="short">{shortLabel}</span>
             </a>
           ))}
         </nav>
         <div className={`net ${cfg.mode}`}>{hostPage ? 'Polkadot App' : cfg.mode === 'local' ? 'Cadena local' : 'Polkadot Hub TestNet'}</div>
+        {!hostPage && <OpsMenu current={page} onExit={() => setExitAsk(true)} />}
       </header>
 
       {busy && <BusyOverlay title={busy} hint="Firmando y esperando el bloque" />}
+      {exitLayer}
       {toast && (
-        <div className="bar error" onClick={() => setToast(null)}>
-          ⚠ {toast}
+        <div className="bar error with-icon" onClick={() => setToast(null)} role="alert">
+          <Icon name="alert" size={18} /> {toast}
         </div>
       )}
-      {readError && ready && <div className="bar error">Sin conexión con la red: {readError}</div>}
+      {readError && ready && <NetworkError cfg={cfg} error={readError} />}
 
       {page === 'demo' && (
         <main className="split">
@@ -248,12 +515,42 @@ export default function App() {
           </Phone>
         </main>
       )}
-      {page === 'enviar' && <main className="single"><Enviar ctx={ctx} /></main>}
-      {page === 'cajeroUS' && <main className="single"><CajeroUS ctx={ctx} /></main>}
-      {page === 'cajeroMX' && <main className="single"><CajeroMX ctx={ctx} /></main>}
-      {page === 'recibido' && <main className="single"><Recibido ctx={ctx} /></main>}
+      {page === 'inicio' && (
+        <main className={mainCls}>
+          <Inicio ctx={ctx} roles={homeRoles} link={link} start={start} onExit={() => setExitAsk(true)} />
+        </main>
+      )}
+      {page === 'enviar' && (
+        <main className={mainCls}>
+          <Enviar ctx={ctx} link={link} step={detail} goStep={(st) => go(st === 'monto' ? link('enviar') : `${link('enviar')}/${st}`)} />
+        </main>
+      )}
+      {page === 'avisos' && (
+        <main className={mainCls}>
+          <Avisos ctx={ctx} role={hostPage ? hostRole : homeRole} link={link} />
+        </main>
+      )}
+      {page === 'ayuda' && (
+        <main className={mainCls}>
+          <AyudaPage ctx={ctx} />
+        </main>
+      )}
+      {page === 'contactos' && (
+        <main className={mainCls}>
+          <Contactos ctx={ctx} role={hostPage ? hostRole : 'abuelita'} link={link} />
+        </main>
+      )}
+      {page === 'cajeroUS' && <main className={mainCls}><CajeroUS ctx={ctx} /></main>}
+      {page === 'cajeroMX' && <main className={mainCls}><CajeroMX ctx={ctx} /></main>}
+      {page === 'recibido' && <main className={mainCls}><Recibido ctx={ctx} /></main>}
+      {page === 'perfil' && <main className={mainCls}><Perfil ctx={ctx} roles={viewRoles} /></main>}
+      {page === 'movimientos' && (
+        <main className={mainCls}>
+          <Movimientos ctx={ctx} roles={viewRoles} ticketId={detail} path={sectionPath('movimientos')} />
+        </main>
+      )}
       {page === 'preparar' && (
-        <main className="single">
+        <main className={mainCls}>
           <Preparar ctx={ctx} setCfg={setCfg} />
         </main>
       )}
@@ -265,39 +562,457 @@ export default function App() {
   );
 }
 
-// Inside the Polkadot App: the user only picks what they came to do. No addresses, tokens or gas on screen.
-function HostHome({ busy, ready, onPick, onDemo }) {
+/// Read errors in plain words. The usual one: the browser is on Polkadot TestNet, whose deployed Remesa is an older
+/// version without the new functions (profiles, movements, encrypted CLABE), so every read reverts.
+function NetworkError({ cfg, error }) {
+  const outdated = cfg.mode === 'testnet' && /revert|returned no data|does not exist/i.test(error);
+  const useLocal = () => {
+    LS.set('remesa.mode', 'local');
+    location.hash = 'inicio';
+    location.reload();
+  };
+  if (!outdated) return <div className="bar error">Sin conexión con la red: {error}</div>;
   return (
-    <main className="single">
-      <div className="screen">
-        <h2>Iris</h2>
-        <p className="muted">Envía dólares desde EE. UU. y que lleguen pesos a México en segundos, sin comisión.</p>
+    <div className="bar error net-error">
+      <strong>El contrato de Polkadot TestNet es una versión anterior.</strong>
+      <span>No tiene las funciones nuevas (perfil, movimientos, CLABE cifrada). Despliega los contratos nuevos en ⚙ → Preparar la demo{import.meta.env.DEV ? ', o vuelve a la cadena local de tu PC.' : '.'}</span>
+      <span className="actions">
+        {import.meta.env.DEV && (
+          <button type="button" className="primary small-btn" onClick={useLocal}>
+            Usar la cadena local
+          </button>
+        )}
+        <a className="small-btn link-btn" href="#preparar">
+          Ir a Preparar
+        </a>
+      </span>
+    </div>
+  );
+}
+
+// ---------- home: banking-app style ----------
+
+/// Line icons drawn inline (no icon font or external file), 24×24, inherit the text color.
+const ICONS = {
+  home: 'M3 11.5 12 4l9 7.5M5.5 9.5V20h13V9.5',
+  send: 'M5 19 19 5M9 5h10v10',
+  receive: 'M19 5 5 19M15 19H5V9',
+  list: 'M8 6h12M8 12h12M8 18h12M4 6h.01M4 12h.01M4 18h.01',
+  user: 'M12 12a4 4 0 1 0 0-8 4 4 0 0 0 0 8ZM4 20c1.5-3.5 4.5-5 8-5s6.5 1.5 8 5',
+  qr: 'M4 4h6v6H4zM14 4h6v6h-6zM4 14h6v6H4zM14 14h2v2h-2zM18 18h2v2h-2zM14 18h2M18 14h2',
+  help: 'M9.5 9a2.5 2.5 0 1 1 3.5 2.3c-.6.3-1 .9-1 1.6V14M12 17.5h.01M12 21a9 9 0 1 0 0-18 9 9 0 0 0 0 18Z',
+  gear: 'M12 15a3 3 0 1 0 0-6 3 3 0 0 0 0 6ZM19.4 13a7.5 7.5 0 0 0 0-2l2-1.5-2-3.4-2.3 1a7.5 7.5 0 0 0-1.7-1L15 3.5h-4l-.4 2.6a7.5 7.5 0 0 0-1.7 1l-2.3-1-2 3.4 2 1.5a7.5 7.5 0 0 0 0 2l-2 1.5 2 3.4 2.3-1a7.5 7.5 0 0 0 1.7 1l.4 2.6h4l.4-2.6a7.5 7.5 0 0 0 1.7-1l2.3 1 2-3.4Z',
+  chevron: 'M9 6l6 6-6 6',
+  shield: 'M12 3 5 6v5c0 4.5 3 8.5 7 10 4-1.5 7-5.5 7-10V6l-7-3Z',
+  bolt: 'M13 3 5 14h6l-1 7 8-11h-6l1-7Z',
+  percent: 'M19 5 5 19M7.5 9a1.5 1.5 0 1 0 0-3 1.5 1.5 0 0 0 0 3ZM16.5 18a1.5 1.5 0 1 0 0-3 1.5 1.5 0 0 0 0 3Z',
+  lock: 'M6 11h12v9H6zM8.5 11V8a3.5 3.5 0 0 1 7 0v3',
+  eye: 'M2.5 12S6 5.5 12 5.5 21.5 12 21.5 12 18 18.5 12 18.5 2.5 12 2.5 12ZM12 15a3 3 0 1 0 0-6 3 3 0 0 0 0 6Z',
+  eyeOff: 'M3 3l18 18M10.6 6c.5-.1.9-.1 1.4-.1C18 5.9 21.5 12 21.5 12a17 17 0 0 1-3.2 3.9M6.6 6.9C3.9 8.6 2.5 12 2.5 12S6 18.5 12 18.5c1.6 0 3-.4 4.2-1M9.9 9.9a3 3 0 0 0 4.2 4.2',
+  bell: 'M6 16V11a6 6 0 0 1 12 0v5l1.5 2h-15L6 16ZM10 20.5a2 2 0 0 0 4 0',
+  alert: 'M12 4 2.5 20h19L12 4ZM12 10v4.5M12 17.5h.01',
+  download: 'M12 4v11M7 10l5 5 5-5M5 20h14',
+  inbox: 'M4 13l2.5-7h11L20 13v6H4v-6ZM4 13h4.5l1.5 2.5h4l1.5-2.5H20',
+  people: 'M9 11a3.5 3.5 0 1 0 0-7 3.5 3.5 0 0 0 0 7ZM2.5 20c1-3.5 3.5-5 6.5-5s5.5 1.5 6.5 5M16 4.5a3.5 3.5 0 0 1 0 6.5M18 15c2 .6 3.2 2.2 3.5 5',
+};
+function Icon({ name, size = 22 }) {
+  return (
+    <svg className="icon" width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+      <path d={ICONS[name]} />
+    </svg>
+  );
+}
+
+/// Grey shimmering placeholders shaped like the content, while it loads (like banking apps).
+function Skeleton({ rows = 3 }) {
+  return (
+    <div className="skeleton" role="status" aria-label="Cargando">
+      {Array.from({ length: rows }, (_, i) => (
+        <div key={i} className="sk-row">
+          <span className="sk sk-circle" />
+          <span className="sk-lines">
+            <span className="sk sk-line" />
+            <span className="sk sk-line short" />
+          </span>
+          <span className="sk sk-amount" />
+        </div>
+      ))}
+    </div>
+  );
+}
+
+/// Friendly empty state: icon in a soft circle, a title and a hint.
+function Empty({ icon = 'inbox', title, hint, children }) {
+  return (
+    <div className="empty">
+      <span className="empty-icon">
+        <Icon name={icon} size={28} />
+      </span>
+      <strong>{title}</strong>
+      {hint && <small className="muted">{hint}</small>}
+      {children}
+    </div>
+  );
+}
+
+/// Hide/show balances, remembered on this device (a common banking-app privacy control).
+function useHideBalance() {
+  const [hidden, setHidden] = useState(() => !!LS.get('iris.hideBalance'));
+  const toggle = () => {
+    LS.set('iris.hideBalance', !hidden);
+    setHidden(!hidden);
+  };
+  return [hidden, toggle];
+}
+
+/// ⚙ menu with the operator screens (demo split, cashiers, setup).
+function OpsMenu({ current, onExit }) {
+  const ref = useRef(null);
+  const close = () => ref.current?.removeAttribute('open');
+  return (
+    <details className="ops" ref={ref}>
+      <summary aria-label="Operación y demo" title="Operación y demo">
+        <Icon name="gear" />
+      </summary>
+      <div className="ops-pop" onClick={close}>
+        <small className="muted">Operación</small>
+        <a href="#bienvenida">Menú de inicio</a>
+        {OPS.map(([k, label]) => (
+          <a key={k} href={`#${k}`} className={current === k ? 'on' : ''}>
+            {label}
+          </a>
+        ))}
+        <button type="button" className="ops-exit" onClick={onExit}>
+          Salir de la app
+        </button>
+      </div>
+    </details>
+  );
+}
+
+// Best MXN per USD right now with the demo cashiers (US rate × MX rate), for the home screens.
+const homeRate = (state) => (state?.us && state?.mx ? (state.us.rate * state.mx.rate) / ch.RATE_SCALE : 0n);
+
+// Inside the Polkadot App, before connecting: a welcome screen. No addresses, tokens or gas on screen.
+function HostHome({ state, busy, ready, onPick, onDemo, onExit, onOps }) {
+  const rate = homeRate(state);
+  return (
+    <main className="single slide-fwd">
+      <div className="welcome">
+        <div className="welcome-hero">
+          <img src={`${import.meta.env.BASE_URL}iris-mark.png`} alt="" className="welcome-mark" />
+          <h1>Iris</h1>
+          <p>Envía dólares, llegan pesos. En segundos y sin comisión.</p>
+          {rate > 0n && (
+            <div className="rate-pill">
+              Hoy: <strong>1 USD = {ch.fmtRate(rate).slice(0, -2)} MXN</strong>
+            </div>
+          )}
+        </div>
         {!ready && <p className="bad">Falta la dirección del contrato en esta versión de la app.</p>}
-        <button className="primary big-choice" disabled={!!busy || !ready} onClick={() => onPick('abuelita')}>
-          Enviar dinero
+        <button className="action-card" disabled={!!busy || !ready} onClick={() => onPick('abuelita')}>
+          <span className="action-icon send">
+            <Icon name="send" />
+          </span>
+          <span className="action-text">
+            <strong>Enviar dinero</strong>
+            <small>Desde EE. UU. con Zelle</small>
+          </span>
+          <Icon name="chevron" size={18} />
         </button>
-        <button className="primary big-choice" disabled={!!busy || !ready} onClick={() => onPick('nieta')}>
-          Recibir dinero
+        <button className="action-card" disabled={!!busy || !ready} onClick={() => onPick('nieta')}>
+          <span className="action-icon receive">
+            <Icon name="receive" />
+          </span>
+          <span className="action-text">
+            <strong>Recibir dinero</strong>
+            <small>A tu cuenta en México por SPEI</small>
+          </span>
+          <Icon name="chevron" size={18} />
         </button>
+        <TrustRow />
+        {onDemo && <Permisos />}
         <Ayuda />
-        {busy && <BusyOverlay title={busy} hint="Acepta los permisos que te pida la Polkadot App." />}
-        <button className="link" onClick={onDemo}>
-          Usar cuenta de demo
-        </button>
-        <small className="muted">build {__BUILD__}</small>
+        {onDemo && (
+          <button className="link" onClick={onDemo}>
+            Usar cuenta de demo
+          </button>
+        )}
+        {onOps && (
+          <button className="link" onClick={onOps}>
+            Operación: demo dividida y cajeros
+          </button>
+        )}
+        {onExit && (
+          <button type="button" className="exit-link" onClick={onExit}>
+            Salir de la app
+          </button>
+        )}
+        <small className="muted center">build {__BUILD__}</small>
       </div>
     </main>
   );
 }
 
-function Ayuda() {
+/// Inside the Polkadot App: what the app will ask for, before it asks.
+function Permisos() {
+  const items = [
+    ['user', 'Conectar tu cuenta', 'Para saber a quién enviar y a quién pagar. Iris nunca ve tus llaves.'],
+    ['bolt', 'Permiso de gas', 'Para que la red procese tus movimientos. Se pide una sola vez.'],
+    ['shield', 'Firmar cada movimiento', 'Tú apruebas cada envío en tu teléfono. Si cancelas, no se mueve nada.'],
+    ['eye', 'Guardar tu foto (opcional)', 'Solo si eliges una foto de perfil: se guarda en Bulletin.'],
+  ];
   return (
-    <details className="help">
+    <details className="help permisos">
+      <summary>¿Qué permisos te pedirá la Polkadot App?</summary>
+      <ul className="perm-list">
+        {items.map(([icon, title, text]) => (
+          <li key={title}>
+            <span className="perm-icon">
+              <Icon name={icon} size={18} />
+            </span>
+            <span>
+              <strong>{title}</strong>
+              <small>{text}</small>
+            </span>
+          </li>
+        ))}
+      </ul>
+      <small className="muted">Puedes decir que no: Iris te explica qué pasó y puedes volver a intentarlo cuando quieras.</small>
+    </details>
+  );
+}
+
+function TrustRow() {
+  return (
+    <div className="trust">
+      <div>
+        <Icon name="percent" size={18} />
+        <span>0% comisión</span>
+      </div>
+      <div>
+        <Icon name="bolt" size={18} />
+        <span>Llega en segundos</span>
+      </div>
+      <div>
+        <Icon name="shield" size={18} />
+        <span>Reglas públicas</span>
+      </div>
+    </div>
+  );
+}
+
+/// Home dashboard after opening the app: greeting, balance/rate card, quick actions, send-again, recent activity.
+function Inicio({ ctx, roles, link, start, onExit }) {
+  const { c, state } = ctx;
+  const [role, setRole] = useState(roles.includes(homeRole) ? homeRole : roles[0]);
+  const [list, setList] = useState(null);
+  const me = c.addr[role];
+  const profile = state.profiles[role];
+  const sender = role === 'abuelita';
+  const changes = `${state.nextId}:${state.transfers.map((t) => t.status).join('')}`;
+  useEffect(() => {
+    let alive = true;
+    ch.getMovements(c, me, { limit: 20 })
+      .then((l) => alive && setList(l))
+      .catch(() => alive && setList([]));
+    return () => {
+      alive = false;
+    };
+  }, [c, me, changes]);
+  const rows = list ?? [];
+  const name = useNames(c, rows.flatMap((t) => [t.sender, t.recipient]));
+  const rate = homeRate(state);
+  const firstName = profile.name ? profile.name.split(' ')[0] : profile.username ? `@${profile.username}` : null;
+  const book = useContacts(me);
+  const [hidden, toggleHidden] = useHideBalance();
+  const seen = new Set(LS.get(seenKey(me)) ?? []);
+  const unread = list ? notificationsFor(list, me, (a) => a).filter((n) => !seen.has(notifSig(n))).length : 0;
+  const incoming = rows.find((t) => t.recipient === me && ['Reserved', 'Assigned'].includes(t.statusName));
+  // Unique recent recipients, for one-tap "send again".
+  const recent = [...new Map(rows.filter((t) => t.sender === me).map((t) => [t.recipient, t])).keys()].slice(0, 4);
+  const sentMonth = rows
+    .filter((t) => t.sender === me && t.statusName !== 'Expired' && new Date(Number(t.createdAt) * 1000).getMonth() === new Date().getMonth())
+    .reduce((s, t) => s + t.amountUSD, 0n);
+
+  const sendTo = (username) => {
+    pendingRecipient = username;
+    location.hash = link('enviar');
+  };
+  // Saved contacts first, then recent recipients not saved yet.
+  const recentUsers = recent.map((a) => name(a)).filter((n) => n.startsWith('@')).map((n) => n.slice(1));
+  const people = [
+    ...book.list.map((x) => ({ key: x.key, label: x.alias })),
+    ...recentUsers.filter((u) => !book.has(u)).map((u) => ({ key: u, label: `@${u}` })),
+  ].slice(0, 8);
+  const actions = sender
+    ? [
+        ['enviar', 'Enviar', 'send'],
+        ['contactos', 'Contactos', 'user'],
+        ['movimientos', 'Movimientos', 'list'],
+      ]
+    : [
+        ['recibido', 'Cobrar', 'qr'],
+        ['movimientos', 'Movimientos', 'list'],
+        ['perfil', 'Perfil', 'user'],
+      ];
+
+  return (
+    <div className="stack home">
+      {roles.length > 1 && (
+        <div className="chips" role="tablist" aria-label="Ver como">
+          {roles.map((r) => (
+            <button key={r} role="tab" aria-selected={r === role} className={r === role ? 'on' : ''} onClick={() => ((homeRole = r), setRole(r), setList(null))}>
+              {HOME_ROLE_ES[r]}
+            </button>
+          ))}
+        </div>
+      )}
+
+      <div className="greet">
+        <a href={`#${link('perfil')}`} aria-label="Mi perfil">
+          <Avatar profile={profile} size={46} />
+        </a>
+        <div>
+          <small className="muted">{sender ? 'Cuenta para enviar · EE. UU.' : 'Cuenta para recibir · México'}</small>
+          <h2>{firstName ? `Hola, ${firstName}` : 'Hola'}</h2>
+        </div>
+        <a className="bell" href={`#${link('avisos')}`} aria-label={unread ? `Avisos: ${unread} nuevos` : 'Avisos'}>
+          <Icon name="bell" size={22} />
+          {unread > 0 && <span className="badge">{unread > 9 ? '9+' : unread}</span>}
+        </a>
+      </div>
+
+      {!profile.username && (
+        <a className="cta" href={`#${link('perfil')}`}>
+          <span>
+            <strong>Crea tu cuenta en 1 minuto</strong>
+            <small>Elige tu @usuario para que te encuentren fácil.</small>
+          </span>
+          <Icon name="chevron" size={18} />
+        </a>
+      )}
+
+      <div className="hero-card">
+        <img src={`${import.meta.env.BASE_URL}iris-mark.png`} alt="" className="hero-mark" />
+        {sender ? (
+          <>
+            <small>Tipo de cambio de hoy</small>
+            <div className="hero-amount">
+              <span className="hero-fx">
+                <Flag country="US" size={22} /> 1 USD =
+              </span>{' '}
+              <Money text={rate ? `$${ch.fmtRate(rate).slice(0, -2)}` : '—'} /> <span>MXN</span>
+            </div>
+            <small className="hero-sub">Enviado este mes: {ch.fmtUSD(sentMonth)} · Comisión $0.00</small>
+            <a className="hero-btn" href={`#${link('enviar')}`}>
+              <Icon name="send" size={18} /> Enviar dinero
+            </a>
+          </>
+        ) : (
+          <>
+            <small>
+              Saldo disponible <Simulado />
+              <button type="button" className="eye-btn" onClick={toggleHidden} aria-label={hidden ? 'Mostrar saldo' : 'Ocultar saldo'} title={hidden ? 'Mostrar saldo' : 'Ocultar saldo'}>
+                <Icon name={hidden ? 'eyeOff' : 'eye'} size={18} />
+              </button>
+            </small>
+            <div className="hero-amount">
+              {hidden ? <span className="hidden-amount">$ •••••</span> : <Money text={ch.fmtMXN(state.mxnBalance).replace(' MXN', '')} />} <span><Flag country="MX" size={20} /> MXN</span>
+            </div>
+            <small className="hero-sub">
+              {myClabe(ctx, role) ? maskClabe(myClabe(ctx, role)) : state.hasBank ? 'CLABE registrada · cifrada' : 'Agrega tu CLABE para recibir'}
+            </small>
+            <a className="hero-btn" href={`#${link('recibido')}`}>
+              <Icon name="qr" size={18} /> Cobrar con QR
+            </a>
+          </>
+        )}
+      </div>
+
+      {incoming && (
+        <a className="notice wait" href={`#${link('movimientos')}/${incoming.id}`}>
+          <Loader /> Tu dinero viene en camino: {name(incoming.sender)} te envió {ch.fmtUSD(incoming.amountUSD)}
+        </a>
+      )}
+
+      <div className="quick">
+        {actions.map(([s, label, icon]) => (
+          <a key={s} href={`#${link(s)}`} className="quick-btn">
+            <span className="quick-icon">
+              <Icon name={icon} />
+            </span>
+            {label}
+          </a>
+        ))}
+        <a href={`#${link('ayuda')}`} className="quick-btn">
+          <span className="quick-icon">
+            <Icon name="help" />
+          </span>
+          Ayuda
+        </a>
+      </div>
+
+      {sender && (
+        <section className="screen section">
+          <div className="section-head">
+            <h3>Tus contactos</h3>
+            <a href={`#${link('contactos')}`}>Administrar</a>
+          </div>
+          <div className="contacts">
+            <a className="contact" href={`#${link('contactos')}`}>
+              <span className="avatar add" style={{ width: 48, height: 48 }}>+</span>
+              <small>Agregar</small>
+            </a>
+            {people.map((p) => (
+              <button key={p.key} type="button" className="contact" onClick={() => sendTo(p.key)}>
+                <Avatar profile={{ name: p.label.replace(/^@/, '') }} size={48} />
+                <small>{p.label}</small>
+              </button>
+            ))}
+          </div>
+          {people.length === 0 && <small className="muted">Guarda a quien le envías seguido para mandarle dinero en un toque.</small>}
+        </section>
+      )}
+
+      <section className="screen section">
+        <div className="section-head">
+          <h3>Actividad reciente</h3>
+          <a href={`#${link('movimientos')}`}>Ver todo</a>
+        </div>
+        {list === null && <Skeleton rows={3} />}
+        {list && rows.length === 0 && (
+          <Empty icon="inbox" title="Aún no hay movimientos" hint={sender ? 'Haz tu primer envío: llega en minutos y sin comisión.' : 'Comparte tu QR o tu @usuario para que te envíen.'} />
+        )}
+        <ul className="moves">
+          {rows.slice(0, 3).map((t) => (
+            <MoveItem key={String(t.id)} t={t} me={me} name={name} href={`#${link('movimientos')}/${t.id}`} />
+          ))}
+        </ul>
+      </section>
+
+      <TrustRow />
+
+      <div className="home-footer">
+        <a href={`#${start}`}>
+          <Icon name="home" size={18} /> Menú de inicio
+        </a>
+        <button type="button" onClick={onExit}>
+          Salir de la app
+        </button>
+      </div>
+    </div>
+  );
+}
+
+function Ayuda({ open }) {
+  return (
+    <details className="help" open={open}>
       <summary>¿Cómo se usa? ¿Cómo funciona?</summary>
       <h3>Cómo se usa</h3>
       <ol>
         <li>
-          <strong>Quien recibe</strong> entra a "Recibir dinero" y registra una sola vez su alias y su CLABE. Ahí ve su código QR.
+          <strong>Quien recibe</strong> entra a "Recibir dinero" y crea su cuenta una sola vez: usuario, nombre y CLABE, con una sola firma. Ahí ve su código QR.
         </li>
         <li>
           <strong>Quien envía</strong> entra a "Enviar dinero", escribe el alias (o escanea el QR) y el monto. Para probar ya, usa el alias <strong>ruben</strong>, que ya está registrado.
@@ -326,24 +1041,31 @@ function Ayuda() {
   );
 }
 
+/// Small, quiet spinner for reads and inline waits (loading the app, reading history…).
 function Loader({ label, big }) {
   return (
     <span className={`loader${big ? ' big' : ''}`} role="status">
-      <span className="pac-wrap" aria-hidden="true">
-        <span className="pac" />
-        <span className="pac-dots" />
-      </span>
+      <span className="spinner" aria-hidden="true" />
       {label && <span>{label}</span>}
     </span>
   );
 }
 
+/// Full-screen loading screen shown ONLY while a movement is being signed and confirmed on-chain
+/// (pay, confirm, SPEI, sign-up…). It is the only place with the chomper eating dots.
 function BusyOverlay({ title, hint }) {
   return (
-    <div className="overlay">
-      <div className="overlay-card">
-        <Loader big label={`${title}…`} />
+    <div className="loading-screen" role="alertdialog" aria-live="polite" aria-label={title}>
+      <div className="ls-inner">
+        <span className="pac-wrap" aria-hidden="true">
+          <span className="pac-dots" />
+          <span className="pac">
+            <span className="pac-eye" />
+          </span>
+        </span>
+        <h2>{title}…</h2>
         <p className="muted">{hint}</p>
+        <small className="ls-note">No cierres la app. Esto tarda unos segundos.</small>
       </div>
     </div>
   );
@@ -389,95 +1111,415 @@ function useBanxico() {
   return rate;
 }
 
-function Enviar({ ctx }) {
+// ---------- shared UI bits for a banking-app feel ----------
+
+/// Small drawn flags (Windows does not render flag emojis).
+function Flag({ country, size = 20 }) {
+  const h = Math.round((size * 2) / 3);
+  if (country === 'US')
+    return (
+      <svg className="flag" width={size} height={h} viewBox="0 0 30 20" aria-hidden="true">
+        <rect width="30" height="20" fill="#fff" />
+        {[0, 2, 4, 6, 8, 10, 12].map((i) => (
+          <rect key={i} y={(i * 20) / 13} width="30" height={20 / 13} fill="#B22234" />
+        ))}
+        <rect width="13" height={(7 * 20) / 13} fill="#3C3B6E" />
+      </svg>
+    );
+  return (
+    <svg className="flag" width={size} height={h} viewBox="0 0 30 20" aria-hidden="true">
+      <rect width="10" height="20" fill="#006847" />
+      <rect x="10" width="10" height="20" fill="#fff" />
+      <rect x="20" width="10" height="20" fill="#CE1126" />
+      <circle cx="15" cy="10" r="2.6" fill="#8C6A2F" />
+    </svg>
+  );
+}
+
+/// "$1,674.59" with the cents smaller, like banking apps. `text` is an already formatted amount.
+function Money({ text, className = '' }) {
+  const m = /^(.*?)([.,]\d{2})(\D*)$/.exec(text ?? '');
+  if (!m) return <span className={`money ${className}`}>{text}</span>;
+  return (
+    <span className={`money ${className}`}>
+      {m[1]}
+      <span className="cents">{m[2]}</span>
+      {m[3]}
+    </span>
+  );
+}
+
+/// Animates a number from its previous value to the new one (respects reduced motion).
+function useCountUp(target, ms = 450) {
+  const [v, setV] = useState(target);
+  const from = useRef(target);
+  useEffect(() => {
+    const reduce = matchMedia('(prefers-reduced-motion: reduce)').matches;
+    if (reduce || !Number.isFinite(target) || !Number.isFinite(from.current)) {
+      from.current = target;
+      return setV(target);
+    }
+    const start = performance.now();
+    const a = from.current;
+    let raf;
+    const step = (t) => {
+      const k = Math.min(1, (t - start) / ms);
+      const e = 1 - Math.pow(1 - k, 3);
+      setV(a + (target - a) * e);
+      if (k < 1) raf = requestAnimationFrame(step);
+      else from.current = target;
+    };
+    raf = requestAnimationFrame(step);
+    return () => cancelAnimationFrame(raf);
+  }, [target, ms]);
+  return v;
+}
+
+/// Light haptic tap (Android browsers; iPhone browsers ignore it).
+const haptic = (pattern = 12) => {
+  try {
+    navigator.vibrate?.(pattern);
+  } catch {}
+};
+
+const fmtMXNnum = (n) => n.toLocaleString('es-MX', { style: 'currency', currency: 'MXN' });
+
+// ---------- Enviar (sender): amount → recipient → review → confirm → success ----------
+
+const SEND_STEPS = [
+  ['monto', 'Monto'],
+  ['para', 'Destinatario'],
+  ['revisar', 'Revisar'],
+];
+const QUICK_AMOUNTS = ['50', '100', '200', '500'];
+
+/// step/goStep come from the route (#enviar, #enviar/para, #enviar/revisar) so the phone's back gesture moves
+/// between steps. Without them (demo split view) the steps live in local state.
+function Enviar({ ctx, link, step: routeStep, goStep }) {
   const { c, state, busy, run, now } = ctx;
-  // "ruben" is registered from the phone, so the demo shows money arriving there; maria belongs to the PC demo nieta.
-  const [key, setKey] = useState('ruben');
+  const book = useContacts(c.addr.abuelita);
+  const [localStep, setLocalStep] = useState('monto');
+  const [key, setKey] = useState(() => {
+    const picked = pendingRecipient;
+    pendingRecipient = null;
+    return picked ?? '';
+  });
+  const [skipSignup, setSkipSignup] = useState(false);
+  const [to, setTo] = useState(null); // profile of whoever the key belongs to
+  const [owner, setOwner] = useState(null); // address the key resolves to (ZERO if nobody)
   const [amount, setAmount] = useState('100');
   const [q, setQ] = useState(null);
   const [dismissed, setDismissed] = useState(0n);
   const [scanning, setScanning] = useState(false);
-  const banxico = useBanxico();
+  const [confirming, setConfirming] = useState(false);
   const amountWei = parseAmount(amount);
 
+  // Quote depends only on the amount; the recipient check only on the key.
   useEffect(() => {
     let alive = true;
-    if (!amountWei || !key) return setQ(null);
-    Promise.all([ch.quote(c, amountWei), ch.resolveKey(c, key)])
-      .then(([q, owner]) => alive && setQ({ ...q, owner }))
+    if (!amountWei) return setQ(null);
+    ch.quote(c, amountWei)
+      .then((x) => alive && setQ(x))
       .catch(() => alive && setQ(null));
     return () => {
       alive = false;
     };
-  }, [c, amount, key, state?.nextId, state?.mx.locked, state?.us.locked]);
+  }, [c, amount, state?.nextId, state?.mx.locked, state?.us.locked]);
+  useEffect(() => {
+    let alive = true;
+    setOwner(null);
+    setTo(null);
+    if (!key) return;
+    ch.resolveKey(c, key)
+      .then(async (o) => {
+        if (!alive) return;
+        setOwner(o);
+        if (o !== ZERO) {
+          const p = await ch.getProfile(c, o);
+          if (alive) setTo(p);
+        }
+      })
+      .catch(() => alive && setOwner(ZERO));
+    return () => {
+      alive = false;
+    };
+  }, [c, key]);
+
+  const received = useCountUp(q?.amountMXN ? Number(ch.formatUnits(q.amountMXN, 18)) : 0);
+
+  // A real user inside the Polkadot App without a profile gets the guided sign-up first (they can skip it).
+  if (c.host?.abuelita && !state.profiles.abuelita.username && !skipSignup)
+    return <Registro ctx={ctx} role="abuelita" profile={state.profiles.abuelita} onSkip={() => setSkipSignup(true)} />;
 
   const current = state.transfers.find((t) => t.sender === c.addr.abuelita && t.id > dismissed);
-  if (current) return <EnvioEnCurso ctx={ctx} t={current} onNew={() => setDismissed(current.id)} />;
+  if (current)
+    return (
+      <EnvioEnCurso
+        ctx={ctx}
+        t={current}
+        link={link}
+        toProfile={to}
+        onNew={() => {
+          setDismissed(current.id);
+          setKey('');
+          goStep ? goStep('monto') : setLocalStep('monto');
+        }}
+      />
+    );
 
-  const keyOk = q && q.owner !== '0x0000000000000000000000000000000000000000';
+  const keyOk = !!owner && owner !== ZERO && owner !== c.addr.abuelita;
+  const noCashier = !!q && (q.us === ZERO || q.mx === ZERO);
+  const amountOk = !!amountWei && !!q && !noCashier;
+  const maxNow = state.us.active && state.mx.active ? (state.us.maxAmount < state.mx.maxAmount ? state.us.maxAmount : state.mx.maxAmount) : 0n;
   const effRate = q?.amountMXN && amountWei ? (q.amountMXN * ch.RATE_SCALE) / amountWei : 0n;
 
-  return (
-    <div className="screen">
-      <h2>Enviar dinero a México</h2>
-      <Ayuda />
-      <label>
-        Clave del receptor (alias o CLABE)
-        <input value={key} onChange={(e) => setKey(e.target.value.trim())} />
-        {key && q && <small className={keyOk ? 'ok' : 'bad'}>{keyOk ? '✔ Clave registrada' : '✖ Clave no registrada'}</small>}
-      </label>
-      {scanning ? (
-        <QrScanner
-          onResult={(k) => {
-            setKey(k);
-            setScanning(false);
-          }}
-          onClose={() => setScanning(false)}
-        />
-      ) : (
-        <button onClick={() => setScanning(true)}>📷 Escanear QR del receptor</button>
-      )}
-      <label>
-        Monto (USD)
-        <input inputMode="decimal" value={amount} onChange={(e) => setAmount(e.target.value)} />
-      </label>
+  // Never show a step whose inputs are missing (e.g. opened #enviar/revisar directly).
+  let step = routeStep ?? localStep;
+  if (step === 'revisar' && !keyOk) step = 'para';
+  if (step !== 'monto' && !amountOk) step = 'monto';
+  const go = (s) => {
+    haptic(8);
+    goStep ? goStep(s) : setLocalStep(s);
+  };
+  const idx = SEND_STEPS.findIndex(([s]) => s === step);
+  const toName = to?.name || (to?.username ? `@${to.username}` : `@${key}`);
 
-      <div className="quote">
-        <div className="big">
-          Recibirá <strong>{q?.amountMXN ? ch.fmtMXN(q.amountMXN) : '—'}</strong>
-        </div>
-        <div className="row">
-          <span>Tipo del cajero</span>
-          <span>{effRate ? ch.fmtRate(effRate) : '—'}</span>
-        </div>
-        <div className="row">
-          <span>Referencia Banxico</span>
-          <span>{ch.fmtRate(state.referenceRate)}</span>
-        </div>
-        {banxico && (
-          <div className="row muted">
-            <span>Banxico FIX {banxico.fecha}</span>
-            <span>{banxico.dato}</span>
-          </div>
+  const send = async () => {
+    setConfirming(false);
+    const hash = await run('Enviando tu dinero', () => ch.send(c, 'abuelita', 'remesa', 'reserve', [key, amountWei]));
+    if (hash) haptic([15, 60, 25]);
+  };
+
+  return (
+    <div className="screen send-flow">
+      <div className="send-head">
+        {idx > 0 && !goStep && (
+          <button type="button" className="icon-btn" aria-label="Paso anterior" onClick={() => go(SEND_STEPS[idx - 1][0])}>
+            ‹
+          </button>
         )}
-        <div className="row">
-          <span>Comisión</span>
-          <span className="ok">$0.00</span>
+        <div className="steps" aria-label={`Paso ${idx + 1} de 3`}>
+          {SEND_STEPS.map(([s, label], i) => (
+            <div key={s} className={`step${i < idx ? ' done' : ''}${i === idx ? ' now' : ''}`}>
+              <span className="bar-fill" />
+              <small>{label}</small>
+            </div>
+          ))}
         </div>
-        <small className="muted">Margen máximo permitido: {Number(state.maxSpreadBps) / 100}% bajo la referencia.</small>
       </div>
 
-      <button
-        className="primary pay"
-        disabled={!!busy || !keyOk || !q?.mx || !amountWei}
-        onClick={() => run('Pagando por Zelle', () => ch.send(c, 'abuelita', 'remesa', 'reserve', [key, amountWei]))}
-      >
-        Pagar {amountWei ? ch.fmtUSD(amountWei) : ''} por Zelle
-      </button>
-      <small className="muted">
-        El pago por Zelle es <Simulado />: al tocarlo se aparta a la cajera y se congela su garantía.
-      </small>
-      {q && !q.mx && amountWei && <small className="bad">No hay cajeros disponibles para este monto.</small>}
+      <div key={step} className={`step-body slide-${goStep ? navDir : 'fwd'}`}>
+        {step === 'monto' && (
+          <>
+            <h2>¿Cuánto quieres enviar?</h2>
+            <div className="fx-card">
+              <label className="fx-row">
+                <span className="fx-label">Tú envías</span>
+                <span className="fx-line">
+                  <span className="fx-prefix">$</span>
+                  <input
+                    className="fx-input"
+                    inputMode="decimal"
+                    autoFocus
+                    value={amount}
+                    onChange={(e) => setAmount(e.target.value.replace(/[^\d.]/g, ''))}
+                    aria-label="Monto en dólares"
+                  />
+                  <span className="fx-cur">
+                    <Flag country="US" /> USD
+                  </span>
+                </span>
+              </label>
+              <div className="fx-sep">
+                <span className="fx-rate">
+                  {effRate ? `1 USD = ${ch.fmtRate(effRate).slice(0, -2)} MXN` : '—'} · <span className="ok">Comisión $0</span>
+                </span>
+              </div>
+              <div className="fx-row">
+                <span className="fx-label">Recibe</span>
+                <span className="fx-line">
+                  <Money text={q?.amountMXN && !noCashier ? fmtMXNnum(received) : '$0.00'} className="fx-out" />
+                  <span className="fx-cur">
+                    <Flag country="MX" /> MXN
+                  </span>
+                </span>
+              </div>
+            </div>
+            <div className="amount-chips">
+              {QUICK_AMOUNTS.map((a) => (
+                <button key={a} type="button" className={amount === a ? 'on' : ''} onClick={() => (haptic(6), setAmount(a))}>
+                  ${a}
+                </button>
+              ))}
+            </div>
+            {amount && !amountWei && <small className="bad">Escribe un monto válido, por ejemplo 100.</small>}
+            {noCashier && amountWei && (
+              <small className="bad">
+                Ningún cajero puede atender {ch.fmtUSD(amountWei)} ahora.
+                {maxNow > 0n && amountWei > maxNow && <> El máximo por envío es {ch.fmtUSD(maxNow)}. Puedes dividirlo en varios envíos.</>}
+              </small>
+            )}
+            <button type="button" className="primary big-btn" disabled={!amountOk} onClick={() => go('para')}>
+              Continuar
+            </button>
+          </>
+        )}
+
+        {step === 'para' && (
+          <>
+            <h2>¿A quién le envías?</h2>
+            <label className="search-field">
+              <Icon name="user" size={18} />
+              <input
+                value={key}
+                autoCapitalize="none"
+                spellCheck={false}
+                placeholder="Escribe su @usuario"
+                onChange={(e) => setKey(e.target.value.trim().replace(/^@/, '').toLowerCase())}
+                aria-label="Usuario de quien recibe"
+              />
+              <button type="button" className="icon-btn" aria-label="Escanear QR" title="Escanear QR" onClick={() => setScanning(!scanning)}>
+                <Icon name="qr" size={18} />
+              </button>
+            </label>
+            {scanning && (
+              <QrScanner
+                onResult={(k) => {
+                  setKey(k);
+                  setScanning(false);
+                  haptic(10);
+                }}
+                onClose={() => setScanning(false)}
+              />
+            )}
+            {key && owner === ZERO && <small className="bad">No encontramos a @{key}. Revisa que esté bien escrito.</small>}
+            {key && owner === c.addr.abuelita && <small className="bad">Ese usuario eres tú.</small>}
+            {keyOk && (
+              <div className="pick-card">
+                <Avatar profile={to ?? { username: key }} size={44} />
+                <span className="move-main">
+                  <strong className="move-title">{toName}</strong>
+                  <small className="muted">@{to?.username || key}</small>
+                </span>
+                <span className="ok pick-check" aria-hidden="true">
+                  ✓
+                </span>
+              </div>
+            )}
+            {keyOk && !book.has(key) && (
+              <button type="button" className="link small save-contact" onClick={() => book.add({ key, alias: to?.name || `@${key}` })}>
+                + Guardar en mis contactos
+              </button>
+            )}
+
+            {book.list.length > 0 && (
+              <>
+                <h3>Tus contactos</h3>
+                <ul className="contact-list pickable">
+                  {book.list.map((x) => (
+                    <li key={x.key}>
+                      <button type="button" className={`contact-row${x.key === key ? ' on' : ''}`} onClick={() => (haptic(6), setKey(x.key))}>
+                        <Avatar profile={{ name: x.alias.replace(/^@/, '') }} size={40} />
+                        <span className="move-main">
+                          <strong className="move-title">{x.alias}</strong>
+                          <small className="muted">@{x.key}</small>
+                        </span>
+                        <Icon name="chevron" size={16} />
+                      </button>
+                    </li>
+                  ))}
+                </ul>
+              </>
+            )}
+            {book.list.length === 0 && link && (
+              <a className="cta subtle" href={`#${link('contactos')}`}>
+                <span>
+                  <strong>Guarda a tus contactos</strong>
+                  <small>Para enviarles dinero en un toque.</small>
+                </span>
+                <Icon name="chevron" size={18} />
+              </a>
+            )}
+            <button type="button" className="primary big-btn" disabled={!keyOk} onClick={() => go('revisar')}>
+              Continuar
+            </button>
+          </>
+        )}
+
+        {step === 'revisar' && (
+          <>
+            <h2>Revisa tu envío</h2>
+            <div className="review-hero">
+              <Avatar profile={to ?? { username: key }} size={56} />
+              <small className="muted">{toName} recibe</small>
+              <Money text={ch.fmtMXN(q.amountMXN).replace(' MXN', '')} className="review-amount" />
+              <span className="fx-cur">
+                <Flag country="MX" /> MXN
+              </span>
+            </div>
+            <div className="card review">
+              <div className="row">
+                <span>Tú envías</span>
+                <strong>{ch.fmtUSD(amountWei)} USD</strong>
+              </div>
+              <div className="row">
+                <span>Tipo de cambio</span>
+                <span>1 USD = {ch.fmtRate(effRate)} MXN</span>
+              </div>
+              <div className="row">
+                <span>Comisión</span>
+                <span className="ok">$0.00</span>
+              </div>
+              <div className="row total">
+                <span>Total a pagar</span>
+                <strong>{ch.fmtUSD(amountWei)}</strong>
+              </div>
+              <div className="row">
+                <span>Pagas con</span>
+                <span>
+                  Zelle <Simulado />
+                </span>
+              </div>
+              <div className="row">
+                <span>Llega a</span>
+                <span>Su cuenta en México (SPEI)</span>
+              </div>
+              <div className="row">
+                <span>Tiempo estimado</span>
+                <span>En minutos</span>
+              </div>
+            </div>
+            <div className="guarantee">
+              <Icon name="shield" size={18} />
+              <span>Al confirmar, tu tipo de cambio queda <strong>garantizado por 15 minutos</strong> y la garantía del cajero se aparta en el contrato.</span>
+            </div>
+            <button type="button" className="primary pay big-btn" disabled={!!busy} onClick={() => (haptic(8), setConfirming(true))}>
+              Enviar {ch.fmtUSD(amountWei)}
+            </button>
+          </>
+        )}
+      </div>
+
+      {confirming && (
+        <div className="sheet-backdrop" onClick={() => setConfirming(false)}>
+          <div className="sheet" role="alertdialog" aria-modal="true" aria-labelledby="confirm-title" onClick={(e) => e.stopPropagation()}>
+            <span className="sheet-handle" aria-hidden="true" />
+            <Avatar profile={to ?? { username: key }} size={52} />
+            <h2 id="confirm-title">¿Enviar {ch.fmtUSD(amountWei)}?</h2>
+            <p className="muted">
+              {toName} recibirá <strong className="ok">{ch.fmtMXN(q.amountMXN)}</strong> en su cuenta en México.
+            </p>
+            <div className="sheet-actions">
+              <button type="button" className="primary pay" autoFocus onClick={send}>
+                Sí, enviar
+              </button>
+              <button type="button" onClick={() => setConfirming(false)}>
+                Cancelar
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }
@@ -540,97 +1582,163 @@ function QrScanner({ onResult, onClose }) {
   );
 }
 
-function EnvioEnCurso({ ctx, t, onNew }) {
+/// After sending: success hero (animated check), live status, guaranteed-rate countdown, timeline and actions.
+function EnvioEnCurso({ ctx, t, link, toProfile, onNew }) {
   const { c, busy, run, now } = ctx;
   const left = Number(t.deadline) - now;
   const us = ctx.state.us;
-
-  if (t.statusName === 'Reserved') {
-    return (
-      <div className="screen">
-        <h2>Pagaste por Zelle</h2>
-        <p className="muted">La garantía de la cajera ya está congelada en el contrato para tu envío.</p>
-        <div className="bank zelle">
-          <div className="bank-head">
-            Zelle <Simulado />
-          </div>
-          <div className="row">
-            <span>Para</span>
-            <span>{us.bankInfo.replace('Zelle: ', '')}</span>
-          </div>
-          <div className="amount">{ch.fmtUSD(t.amountUSD)}</div>
-          {left > 0 ? (
-            <>
-              <p className="ok">✔ Pagado. Esperando que la cajera confirme que recibió tu Zelle…</p>
-              <small className="muted">Si no confirma, la reserva vence en {mmss(left)}</small>
-            </>
-          ) : (
-            <>
-              <p className="bad">La reserva caducó.</p>
-              <button disabled={!!busy} onClick={() => run('Liberando reserva', () => ch.send(c, 'abuelita', 'remesa', 'expireReservation', [t.id]))}>
-                Liberar y empezar de nuevo
-              </button>
-            </>
-          )}
-        </div>
-      </div>
-    );
-  }
+  // Recipient's profile from the transfer itself, so the name is right even after a reload.
+  const [rp, setRp] = useState(toProfile);
+  useEffect(() => {
+    let alive = true;
+    ch.getProfile(c, t.recipient).then((p) => alive && setRp(p)).catch(() => {});
+    return () => {
+      alive = false;
+    };
+  }, [c, t.recipient]);
+  const toName = rp?.name || (rp?.username ? `@${rp.username}` : 'Tu destinatario');
+  const prev = useRef(t.statusName);
+  useEffect(() => {
+    if (prev.current !== t.statusName && ['Paid', 'Confirmed'].includes(t.statusName)) haptic([10, 40, 10]);
+    prev.current = t.statusName;
+  }, [t.statusName]);
 
   if (t.statusName === 'Expired')
     return (
-      <div className="screen">
-        <h2>Reserva caducada</h2>
-        <p className="muted">No se cobró nada. La garantía del cajero se liberó.</p>
-        <button className="primary" onClick={onNew}>
+      <div className="screen send-flow">
+        <div className="result-hero">
+          <span className="result-icon warn" aria-hidden="true">
+            !
+          </span>
+          <h2>La reserva caducó</h2>
+          <p className="muted">No se cobró nada y la garantía del cajero se liberó. Puedes intentarlo de nuevo.</p>
+        </div>
+        <button className="primary big-btn" onClick={onNew}>
           Nuevo envío
         </button>
       </div>
     );
 
+  const HERO = {
+    Reserved: ['¡Envío creado!', 'Esperando que la cajera confirme tu pago por Zelle.'],
+    Assigned: ['Tu dinero va en camino', 'Un cajero en México está depositando por SPEI.'],
+    Paid: ['¡Depositado!', `${toName} ya tiene el dinero en su cuenta.`],
+    Confirmed: ['¡Entregado!', `${toName} confirmó que recibió el dinero.`],
+    Disputed: ['Envío en revisión', 'Quien recibe dice que no le llegó. Los fondos quedan congelados.'],
+  };
+  const [title, subtitle] = HERO[t.statusName] ?? ['Envío', ''];
+  const done = ['Paid', 'Confirmed'].includes(t.statusName);
+  // The contract fixes amountMXN when the MX cashier is assigned; until then show the estimate at the best MX rate.
+  const estimated = !t.amountMXN;
+  const mxn = t.amountMXN || (t.usdtAmount * ctx.state.mx.rate) / ch.RATE_SCALE;
+
   return (
-    <div className="screen">
-      <h2>Envío #{String(t.id)}</h2>
+    <div className="screen send-flow">
+      <div className="result-hero">
+        {t.statusName === 'Disputed' ? (
+          <span className="result-icon warn" aria-hidden="true">
+            !
+          </span>
+        ) : (
+          <svg className={`check-anim${done ? ' done' : ''}`} viewBox="0 0 52 52" aria-hidden="true">
+            <circle cx="26" cy="26" r="24" />
+            <path d="M15 27l7 7 15-16" />
+          </svg>
+        )}
+        <h2>{title}</h2>
+        <p className="muted">{subtitle}</p>
+        <Money text={ch.fmtMXN(mxn).replace(' MXN', '')} className="review-amount" />
+        <small className="muted">
+          <Flag country="MX" size={16} /> MXN{estimated ? ' aprox.' : ''} para {toName} · envío #{String(t.id)}
+        </small>
+      </div>
+
+      {t.statusName === 'Reserved' &&
+        (left > 0 ? (
+          <div className="guarantee">
+            <Icon name="shield" size={18} />
+            <span>
+              Tipo de cambio garantizado · <strong className="mono">{mmss(left)}</strong>
+              <br />
+              <small className="muted">
+                Pagaste {ch.fmtUSD(t.amountUSD)} por Zelle a {us.bankInfo.replace('Zelle: ', '')} <Simulado />
+              </small>
+            </span>
+          </div>
+        ) : (
+          <div className="guarantee bad-box">
+            <span>La reserva venció sin confirmación de la cajera.</span>
+            <button disabled={!!busy} onClick={() => run('Liberando reserva', () => ch.send(c, 'abuelita', 'remesa', 'expireReservation', [t.id]))}>
+              Liberar y empezar de nuevo
+            </button>
+          </div>
+        ))}
+
       <Tracker t={t} />
-      <div className="quote">
+
+      <div className="card review">
         <div className="row">
           <span>Enviaste</span>
-          <span>{ch.fmtUSD(t.amountUSD)}</span>
+          <span>{ch.fmtUSD(t.amountUSD)} USD</span>
         </div>
         <div className="row">
           <span>Recibe</span>
-          <strong>{ch.fmtMXN(t.amountMXN)}</strong>
+          <strong>{ch.fmtMXN(mxn)}{estimated ? ' aprox.' : ''}</strong>
         </div>
         <div className="row">
           <span>Comisión</span>
           <span className="ok">$0.00</span>
         </div>
       </div>
-      {['Confirmed', 'Disputed'].includes(t.statusName) && (
-        <button className="primary" onClick={onNew}>
-          Nuevo envío
-        </button>
-      )}
+
+      <div className="actions">
+        {link && (
+          <a className="link-btn small-btn" href={`#${link('movimientos')}/${t.id}`}>
+            Ver comprobante
+          </a>
+        )}
+        {['Confirmed', 'Disputed', 'Paid'].includes(t.statusName) && (
+          <button className="primary" onClick={onNew}>
+            Nuevo envío
+          </button>
+        )}
+      </div>
     </div>
   );
 }
 
+/// Vertical timeline of the transfer, like a parcel tracker.
 function Tracker({ t }) {
   const steps = [
-    ['Reserved', 'Cajero US apartado'],
-    ['Assigned', 'Zelle recibido · cajero MX asignado'],
-    ['Paid', 'SPEI enviado'],
-    ['Confirmed', 'La nieta confirmó'],
+    ['Reserved', 'Envío creado', 'Tu tipo de cambio quedó garantizado'],
+    ['Assigned', 'Zelle confirmado', 'Un cajero en México tomó tu envío'],
+    ['Paid', 'Depositado por SPEI', 'El dinero llegó a su cuenta'],
+    ['Confirmed', 'Recibido', 'Quien recibe confirmó'],
   ];
   const at = t.status === 5 ? 3 : t.status; // Disputed stops after Paid
   return (
-    <ol className="tracker">
-      {steps.map(([s, label], i) => (
-        <li key={s} className={at >= i + 1 ? 'done' : at === i ? 'now' : ''}>
-          {label}
+    <ol className="timeline-v">
+      {steps.map(([s, label, hint], i) => {
+        const cls = at >= i + 1 ? 'done' : at === i ? 'now' : '';
+        return (
+          <li key={s} className={cls}>
+            <span className="tl-dot" aria-hidden="true" />
+            <span className="tl-text">
+              <strong>{label}</strong>
+              <small className="muted">{hint}</small>
+            </span>
+          </li>
+        );
+      })}
+      {t.statusName === 'Disputed' && (
+        <li className="bad">
+          <span className="tl-dot" aria-hidden="true" />
+          <span className="tl-text">
+            <strong>En disputa</strong>
+            <small className="muted">Los fondos quedan congelados</small>
+          </span>
         </li>
-      ))}
-      {t.statusName === 'Disputed' && <li className="bad">En disputa: los fondos quedan congelados</li>}
+      )}
     </ol>
   );
 }
@@ -668,7 +1776,7 @@ function CajeroUS({ ctx }) {
         );
       })}
       <h3>Mi garantía y reputación</h3>
-      <CashierCard name="Chelsea" k={state.us} rateLabel="dólar digital por USD" />
+      <CashierCard ctx={ctx} role="cajeroUS" name="Chelsea" k={state.us} rateLabel="dólar digital por USD" />
       <History state={state} />
     </div>
   );
@@ -687,7 +1795,7 @@ function CajeroMX({ ctx }) {
         <SpeiCard key={String(t.id)} ctx={ctx} t={t} />
       ))}
       <h3>Mi garantía y reputación</h3>
-      <CashierCard name="Rubén" k={state.mx} rateLabel="MXN por dólar" />
+      <CashierCard ctx={ctx} role="cajeroMX" name="Rubén" k={state.mx} rateLabel="MXN por dólar" />
       <History state={state} />
     </div>
   );
@@ -711,9 +1819,13 @@ function History({ state }) {
 function SpeiCard({ ctx, t }) {
   const { c, busy, run, now } = ctx;
   const [phase, setPhase] = useState(null);
-  const [clabe, setClabe] = useState('');
+  const [clabe, setClabe] = useState(null); // null: reading · '' : this device cannot decrypt
   useEffect(() => {
-    ch.clabeOf(c, t.recipient).then(setClabe).catch(() => {});
+    // The CLABE is on-chain only encrypted; this cashier device decrypts it with the network key.
+    ch.bankRefOf(c, t.recipient)
+      .then((ref) => ch.openClabe(ref, ctx.cfg.keys?.bank))
+      .then((x) => setClabe(x ?? ''))
+      .catch(() => setClabe(''));
   }, [c, t.recipient]);
   const left = Number(t.deadline) - now;
 
@@ -733,7 +1845,7 @@ function SpeiCard({ ctx, t }) {
       </div>
       <div className="row">
         <span>CLABE</span>
-        <span className="mono">{clabe}</span>
+        <span className="mono">{clabe === null ? '…' : clabe || 'Cifrada (falta la llave de cajero)'}</span>
       </div>
       <div className="amount">{ch.fmtMXN(t.amountMXN)}</div>
       <div className="row muted">
@@ -759,7 +1871,60 @@ function SpeiCard({ ctx, t }) {
   );
 }
 
-function CashierCard({ name, k, rateLabel }) {
+/// "Máximo por envío" row with an inline editor. Raising it above the collateral tops the collateral up first.
+function MaxEditor({ ctx, role, k }) {
+  const { c, busy, run } = ctx;
+  const [editing, setEditing] = useState(false);
+  const [value, setValue] = useState('');
+  const [step, setStep] = useState(null);
+  const wei = parseAmount(value);
+  const extra = wei && wei > k.collateral ? wei - k.collateral : 0n;
+
+  if (!editing)
+    return (
+      <div className="row">
+        <span>Máximo por envío</span>
+        <span>
+          {ch.fmtUSD(k.maxAmount)}{' '}
+          <button type="button" className="link small" onClick={() => (setValue(ch.formatUnits(k.maxAmount, 18)), setEditing(true))}>
+            Cambiar
+          </button>
+        </span>
+      </div>
+    );
+
+  const save = async (e) => {
+    e.preventDefault();
+    const tx = await run('Cambiando el máximo por envío', () => ch.setCashierMax(c, role, wei, setStep));
+    setStep(null);
+    if (tx) setEditing(false);
+  };
+  return (
+    <form className="max-editor" onSubmit={save}>
+      <label>
+        Nuevo máximo por envío (USD)
+        <input autoFocus inputMode="decimal" value={value} onChange={(e) => setValue(e.target.value)} />
+      </label>
+      {!wei && value && <small className="bad">Escribe un monto válido.</small>}
+      {extra > 0n && (
+        <small className="muted">
+          Tu garantía ({ch.fmtUSD(k.collateral)}) debe cubrir el máximo: se agregarán {ch.fmtUSD(extra)} <Simulado />
+        </small>
+      )}
+      {step && <Loader label={step} />}
+      <div className="actions">
+        <button type="button" onClick={() => setEditing(false)}>
+          Cancelar
+        </button>
+        <button type="submit" className="primary" disabled={!!busy || !wei}>
+          Guardar
+        </button>
+      </div>
+    </form>
+  );
+}
+
+function CashierCard({ ctx, role, name, k, rateLabel }) {
   return (
     <div className="card">
       <div className="card-head">
@@ -778,6 +1943,7 @@ function CashierCard({ name, k, rateLabel }) {
         <span>Tipo ({rateLabel})</span>
         <span>{ch.fmtRate(k.rate)}</span>
       </div>
+      <MaxEditor ctx={ctx} role={role} k={k} />
       <div className="row">
         <span>Reputación</span>
         <span>
@@ -790,27 +1956,1017 @@ function CashierCard({ name, k, rateLabel }) {
 
 // ---------- Recibido (recipient) ----------
 
-// First visit of a new recipient (e.g. the phone's Product account): claim an alias and a CLABE once.
-function RegistrarClave({ ctx }) {
-  const { c, busy, run } = ctx;
+// ---------- movements (dashboard) and tickets ----------
+
+const ACTIVE = ['Reserved', 'Assigned', 'Paid'];
+const DONE = ['Confirmed'];
+const fmtDate = (s) => (s ? new Date(Number(s) * 1000).toLocaleString('es-MX', { dateStyle: 'medium', timeStyle: 'short' }) : '—');
+
+/// Names for addresses in tickets and lists: "@maria_mx" when they have a profile. Cached per address.
+function useNames(c, addresses) {
+  const [names, setNames] = useState({});
+  const key = [...new Set(addresses.filter(Boolean))].sort().join();
+  useEffect(() => {
+    let alive = true;
+    const missing = key.split(',').filter((a) => a && a !== ZERO && !(a in names));
+    if (!missing.length) return;
+    Promise.all(missing.map((a) => ch.getProfile(c, a).then((p) => [a, p]).catch(() => [a, null]))).then((rows) => {
+      if (alive) setNames((n) => ({ ...n, ...Object.fromEntries(rows) }));
+    });
+    return () => {
+      alive = false;
+    };
+  }, [c, key]);
+  return (a) => (!a || a === ZERO ? '—' : ch.displayName(names[a], a));
+}
+
+/// How a transfer looks from one account: direction, who is on the other side, and the amount that matters to them.
+function perspective(t, me) {
+  if (t.sender === me) return { dir: 'out', icon: '↑', other: t.recipient, verb: 'Enviaste a', label: 'Envío', amount: `−${ch.fmtUSD(t.amountUSD)}` };
+  if (t.recipient === me) return { dir: 'in', icon: '↓', other: t.sender, verb: 'Recibiste de', label: 'Recibido', amount: t.amountMXN ? `+${ch.fmtMXN(t.amountMXN)}` : '—' };
+  return { dir: 'cashier', icon: '⇄', other: t.sender, verb: 'Atendiste envío de', label: 'Atendido', amount: ch.fmtUSD(t.amountUSD) };
+}
+
+function MoveItem({ t, me, name, href }) {
+  const p = perspective(t, me);
+  return (
+    <li>
+      <a href={href} className="move">
+        <span className={`move-icon ${p.dir}`} aria-hidden="true">
+          {p.icon}
+        </span>
+        <span className="move-main">
+          <span className="move-title">{name(p.other)}</span>
+          <small className="muted">
+            {p.label} #{String(t.id)} · {fmtDate(t.createdAt)}
+          </small>
+        </span>
+        <span className="move-side">
+          <Money text={p.amount} className={`move-amount${p.dir === 'in' ? ' ok' : ''}`} />
+          <span className={`st ${t.statusName}`}>{STATUS_ES[t.statusName]}</span>
+        </span>
+      </a>
+    </li>
+  );
+}
+
+function Movimientos({ ctx, roles, ticketId, path }) {
+  const { c, state } = ctx;
+  const [role, setRole] = useState(roles[0]);
+  const [list, setList] = useState(null);
+  const [filter, setFilter] = useState('all');
+  const me = c.addr[role];
+  // Refetch when any transfer changes state (the shared poll updates `state` every 2 s).
+  const changes = `${state.nextId}:${state.transfers.map((t) => t.status).join('')}`;
+  useEffect(() => {
+    let alive = true;
+    ch.getMovements(c, me)
+      .then((l) => alive && setList(l))
+      .catch(() => alive && setList([]));
+    return () => {
+      alive = false;
+    };
+  }, [c, me, changes]);
+  const name = useNames(c, (list ?? []).flatMap((t) => [t.sender, t.recipient]));
+
+  if (ticketId) return <Ticket ctx={ctx} id={BigInt(ticketId)} me={me} />;
+
+  const picker = roles.length > 1 && (
+    <div className="chips" role="tablist">
+      {roles.map((r) => (
+        <button key={r} role="tab" aria-selected={r === role} className={r === role ? 'on' : ''} onClick={() => (setRole(r), setList(null))}>
+          {ROLE_ES[r]}
+        </button>
+      ))}
+    </div>
+  );
+
+  const rows = list ?? [];
+  const sentUSD = rows.filter((t) => t.sender === me && t.statusName !== 'Expired').reduce((s, t) => s + t.amountUSD, 0n);
+  const gotMXN = rows.filter((t) => t.recipient === me && ['Paid', 'Confirmed'].includes(t.statusName)).reduce((s, t) => s + t.amountMXN, 0n);
+  const active = rows.filter((t) => ACTIVE.includes(t.statusName)).length;
+  const done = rows.filter((t) => DONE.includes(t.statusName)).length;
+  const shown = rows.filter((t) =>
+    filter === 'active' ? ACTIVE.includes(t.statusName) : filter === 'done' ? DONE.includes(t.statusName) : filter === 'other' ? !ACTIVE.includes(t.statusName) && !DONE.includes(t.statusName) : true,
+  );
+
+  return (
+    <div className="stack">
+      {picker}
+      <div className="screen">
+        <h2>Movimientos</h2>
+        <div className="stats">
+          <div className="stat">
+            <small>Enviado</small>
+            <strong>{ch.fmtUSD(sentUSD)}</strong>
+          </div>
+          <div className="stat">
+            <small>Recibido</small>
+            <strong>{ch.fmtMXN(gotMXN).replace(' MXN', '')}</strong>
+          </div>
+          <div className="stat">
+            <small>En curso</small>
+            <strong>{active}</strong>
+          </div>
+          <div className="stat">
+            <small>Completados</small>
+            <strong>{done}</strong>
+          </div>
+        </div>
+        <div className="chips">
+          {[
+            ['all', 'Todos'],
+            ['active', 'En curso'],
+            ['done', 'Completados'],
+            ['other', 'Otros'],
+          ].map(([k, l]) => (
+            <button key={k} className={filter === k ? 'on' : ''} onClick={() => setFilter(k)}>
+              {l}
+            </button>
+          ))}
+        </div>
+        {list === null && <Skeleton rows={4} />}
+        {list && shown.length === 0 && (rows.length ? <Empty icon="list" title="Nada en este filtro" hint="Prueba con «Todos»." /> : <Empty icon="inbox" title="Aún no tienes movimientos" hint="Aquí verás cada envío con su comprobante." />)}
+        <ul className="moves">
+          {shown.map((t) => (
+            <MoveItem key={String(t.id)} t={t} me={me} name={name} href={`#${path}/${t.id}`} />
+          ))}
+        </ul>
+        <small className="muted">Este historial se lee directo del contrato: nadie puede borrarlo ni cambiarlo.</small>
+      </div>
+    </div>
+  );
+}
+
+/// One transfer as a ticket: amounts, people, folio and every step with the transaction that proves it.
+function Ticket({ ctx, id, me }) {
+  const { c, state } = ctx;
+  const [t, setT] = useState(null);
+  const [error, setError] = useState(null);
+  const [qr, setQr] = useState(null);
+  const [copied, setCopied] = useState(false);
+  const live = state.transfers.find((x) => x.id === id)?.status;
+  useEffect(() => {
+    let alive = true;
+    ch.getTicket(c, id)
+      .then((x) => alive && setT(x))
+      .catch((e) => alive && setError(ch.errorText(e)));
+    return () => {
+      alive = false;
+    };
+  }, [c, id, live]);
+  const name = useNames(c, t ? [t.sender, t.recipient, t.cashierUS, t.cashierMX] : []);
+  const proof = t?.steps.at(-1)?.txHash;
+  useEffect(() => {
+    const url = proof && ctx.txUrl(proof);
+    if (!url) return setQr(null);
+    QRCode.toDataURL(url, { margin: 1, width: 140 }).then(setQr);
+  }, [proof]);
+
+  if (error) return <div className="screen"><p className="bad">No se pudo leer el ticket: {error}</p></div>;
+  if (!t)
+    return (
+      <div className="screen">
+        <Skeleton rows={5} />
+      </div>
+    );
+  if (t.statusName === 'None') return <div className="screen"><p className="muted">No existe el envío #{String(id)}.</p></div>;
+
+  const p = perspective(t, me);
+  const rate = t.amountMXN && t.amountUSD ? (t.amountMXN * ch.RATE_SCALE) / t.amountUSD : 0n;
+  const summary = [
+    `Ticket Iris #${t.id}`,
+    `${name(t.sender)} → ${name(t.recipient)}`,
+    `Enviado: ${ch.fmtUSD(t.amountUSD)}`,
+    `Recibe: ${t.amountMXN ? ch.fmtMXN(t.amountMXN) : '—'}`,
+    `Comisión: $0.00`,
+    t.folio && `Folio SPEI: ${t.folio}`,
+    `Estado: ${STATUS_ES[t.statusName]}`,
+    proof && `Comprobante: ${ctx.txUrl(proof) ?? proof}`,
+  ]
+    .filter(Boolean)
+    .join('\n');
+  const share = async () => {
+    try {
+      if (navigator.share) return await navigator.share({ title: `Ticket Iris #${t.id}`, text: summary });
+      await navigator.clipboard.writeText(summary);
+      setCopied(true);
+      setTimeout(() => setCopied(false), 1500);
+    } catch {}
+  };
+
+  return (
+    <div className="screen ticket">
+      <div className="ticket-head">
+        <small className="muted">Ticket · envío #{String(t.id)}</small>
+        <span className={`st ${t.statusName}`}>{STATUS_ES[t.statusName]}</span>
+      </div>
+      <div className="ticket-amount">
+        <Money text={t.amountMXN ? ch.fmtMXN(t.amountMXN) : ch.fmtUSD(t.amountUSD)} />
+      </div>
+      <small className="muted">
+        {p.verb} {name(p.other)}
+      </small>
+
+      <div className="card">
+        <div className="row"><span>Envía</span><strong>{name(t.sender)}</strong></div>
+        <div className="row"><span>Recibe</span><strong>{name(t.recipient)}</strong></div>
+        <div className="row"><span>Monto enviado</span><span>{ch.fmtUSD(t.amountUSD)}</span></div>
+        <div className="row"><span>Dólar digital</span><span>{ch.fmtUSD(t.usdtAmount)}</span></div>
+        <div className="row"><span>Tipo de cambio</span><span>{rate ? ch.fmtRate(rate) : '—'}</span></div>
+        <div className="row"><span>Comisión</span><span className="ok">$0.00</span></div>
+        <div className="row"><span>Cajera US</span><span>{name(t.cashierUS)}</span></div>
+        <div className="row"><span>Cajero MX</span><span>{name(t.cashierMX)}</span></div>
+        {t.folio && <div className="row"><span>Folio SPEI</span><span className="mono">{t.folio}</span></div>}
+        <div className="row"><span>Creado</span><span>{fmtDate(t.createdAt)}</span></div>
+        {t.paidAt > 0n && <div className="row"><span>Pagado</span><span>{fmtDate(t.paidAt)}</span></div>}
+      </div>
+
+      <h3>Pasos en la blockchain</h3>
+      <ol className="timeline">
+        {t.steps.map((s, i) => (
+          <li key={i}>
+            <strong>{ch.TICKET_STEPS.find(([e]) => e === s.event)?.[1] ?? 'Cajero reasignado'}</strong>
+            <small className="muted">
+              {fmtDate(s.time)} · bloque {String(s.block)}
+            </small>
+            <TxLink ctx={ctx} hash={s.txHash} label="Ver transacción" />
+          </li>
+        ))}
+      </ol>
+
+      {qr && <img className="qr" src={qr} alt="Código QR del comprobante en el explorador de bloques" />}
+      <div className="actions">
+        <button type="button" className="primary with-icon center-content" onClick={() => downloadReceipt(t, name, proof && (ctx.txUrl(proof) ?? proof))}>
+          <Icon name="download" size={18} /> Descargar comprobante
+        </button>
+        <button type="button" onClick={share}>
+          {copied ? 'Copiado' : navigator.share ? 'Compartir' : 'Copiar texto'}
+        </button>
+      </div>
+    </div>
+  );
+}
+
+// ---------- contacts (saved recipients) ----------
+// Privacy: the address book never goes on-chain (it would publish who sends money to whom).
+// It lives on this device, per account. Inside the Polkadot App, whether local storage persists is POR VERIFICAR;
+// if it does not, contacts last for the session.
+
+const contactsKey = (owner) => `remesa.contacts.${owner}`;
+
+function useContacts(owner) {
+  const [list, setList] = useState(() => LS.get(contactsKey(owner)) ?? []);
+  useEffect(() => setList(LS.get(contactsKey(owner)) ?? []), [owner]);
+  const save = (next) => {
+    setList(next);
+    LS.set(contactsKey(owner), next);
+  };
+  return {
+    list,
+    has: (key) => list.some((x) => x.key === key),
+    add: (contact) => save([{ ...contact, addedAt: Date.now() }, ...list.filter((x) => x.key !== contact.key)]),
+    remove: (key) => save(list.filter((x) => x.key !== key)),
+  };
+}
+
+/// Type a @username, the app checks it on-chain and shows who it is before saving.
+function NuevoContacto({ ctx, me, book, onDone }) {
+  const { c } = ctx;
   const [alias, setAlias] = useState('');
-  const [clabe, setClabe] = useState('');
-  const ok = alias.length > 0 && /^\d{18}$/.test(clabe);
+  const [key, setKey] = useState('');
+  const [found, setFound] = useState(null); // null: idle/checking · { owner, profile } · { error }
+  const clean = ch.normalizeUsername(key.replace(/^@/, ''));
+
+  useEffect(() => {
+    setFound(null);
+    if (ch.usernameProblem(clean)) return;
+    let alive = true;
+    const t = setTimeout(async () => {
+      try {
+        const owner = await ch.resolveUsername(c, clean);
+        if (!alive) return;
+        if (owner === ZERO) return setFound({ error: `No existe @${clean}. Pídele su usuario exacto.` });
+        if (owner === me) return setFound({ error: 'Ese usuario eres tú.' });
+        const profile = await ch.getProfile(c, owner);
+        if (alive) setFound({ owner, profile });
+      } catch {
+        if (alive) setFound({ error: 'No se pudo revisar. Intenta de nuevo.' });
+      }
+    }, 400);
+    return () => {
+      alive = false;
+      clearTimeout(t);
+    };
+  }, [c, me, clean]);
+
+  const exists = book.has(clean);
+  const ok = found?.owner && !exists;
+  const submit = (e) => {
+    e.preventDefault();
+    if (!ok) return;
+    book.add({ key: clean, alias: alias.trim() || found.profile?.name || `@${clean}` });
+    onDone?.(clean);
+  };
+
+  return (
+    <form className="card new-contact" onSubmit={submit}>
+      <strong>Nuevo contacto</strong>
+      <label>
+        Su usuario
+        <div className="at-input">
+          <span>@</span>
+          <input autoFocus autoCapitalize="none" spellCheck={false} value={key} onChange={(e) => setKey(e.target.value)} placeholder="maria_mx" />
+        </div>
+        {clean && ch.usernameProblem(clean) && <small className="muted">{ch.usernameProblem(clean)}</small>}
+        {clean && !ch.usernameProblem(clean) && !found && <small className="muted">Buscando…</small>}
+        {found?.error && <small className="bad">✖ {found.error}</small>}
+        {found?.owner && (
+          <small className={exists ? 'muted' : 'ok'}>
+            {exists ? 'Ya está en tus contactos.' : `✔ ${found.profile?.name ? `${found.profile.name} · ` : ''}@${clean}`}
+          </small>
+        )}
+      </label>
+      <label>
+        ¿Cómo le dices? <span className="count">opcional</span>
+        <input value={alias} maxLength={40} onChange={(e) => setAlias(e.target.value)} placeholder={found?.profile?.name || 'Ej. Mi nieta María'} />
+      </label>
+      <div className="actions">
+        {onDone && (
+          <button type="button" onClick={() => onDone(null)}>
+            Cancelar
+          </button>
+        )}
+        <button type="submit" className="primary" disabled={!ok}>
+          Guardar contacto
+        </button>
+      </div>
+    </form>
+  );
+}
+
+function Contactos({ ctx, role, link }) {
+  const { c } = ctx;
+  const me = c.addr[role];
+  const book = useContacts(me);
+  const [hidden, toggleHidden] = useHideBalance();
+  const seen = new Set(LS.get(seenKey(me)) ?? []);
+  const unread = list ? notificationsFor(list, me, (a) => a).filter((n) => !seen.has(notifSig(n))).length : 0;
+  const [adding, setAdding] = useState(false);
+  const [query, setQuery] = useState('');
+  const [confirmDel, setConfirmDel] = useState(null);
+  const q = query.trim().toLowerCase();
+  const shown = book.list.filter((x) => !q || x.alias.toLowerCase().includes(q) || x.key.includes(q.replace(/^@/, '')));
+  const sendTo = (key) => {
+    pendingRecipient = key;
+    location.hash = link('enviar');
+  };
+
+  return (
+    <div className="stack">
+      <div className="screen">
+        <div className="section-head">
+          <h2>Contactos</h2>
+          {!adding && (
+            <button type="button" className="primary small-btn" onClick={() => setAdding(true)}>
+              + Agregar
+            </button>
+          )}
+        </div>
+        <p className="privacy-note"><Icon name="lock" size={16} /> Tus contactos se guardan solo en este dispositivo. No se publican en la blockchain: nadie puede ver a quién le envías dinero.</p>
+        {(adding || book.list.length === 0) && <NuevoContacto ctx={ctx} me={me} book={book} onDone={book.list.length ? () => setAdding(false) : undefined} />}
+        {book.list.length > 4 && <input type="search" value={query} onChange={(e) => setQuery(e.target.value)} placeholder="Buscar por nombre o @usuario" />}
+        <ul className="contact-list">
+          {shown.map((x) => (
+            <li key={x.key}>
+              <Avatar profile={{ name: x.alias.replace(/^@/, '') }} size={44} />
+              <span className="move-main">
+                <strong className="move-title">{x.alias}</strong>
+                <small className="muted">@{x.key}</small>
+              </span>
+              {confirmDel === x.key ? (
+                <span className="row-actions">
+                  <button type="button" className="danger small-btn" onClick={() => (book.remove(x.key), setConfirmDel(null))}>
+                    Eliminar
+                  </button>
+                  <button type="button" className="small-btn" onClick={() => setConfirmDel(null)}>
+                    No
+                  </button>
+                </span>
+              ) : (
+                <span className="row-actions">
+                  <button type="button" className="primary small-btn" onClick={() => sendTo(x.key)}>
+                    Enviar
+                  </button>
+                  <button type="button" className="icon-btn" aria-label={`Eliminar a ${x.alias}`} title="Eliminar" onClick={() => setConfirmDel(x.key)}>
+                    ✕
+                  </button>
+                </span>
+              )}
+            </li>
+          ))}
+        </ul>
+        {book.list.length > 0 && shown.length === 0 && <p className="muted">Nadie coincide con “{query}”.</p>}
+      </div>
+    </div>
+  );
+}
+
+// ---------- trust: downloadable receipt, notifications, help ----------
+
+/// Draws the ticket as a PNG receipt (logo, amount, people, folio, QR) and downloads it.
+/// Inside the Polkadot App, whether downloads are allowed is POR VERIFICAR; there the "share" button still works.
+async function downloadReceipt(t, name, proofUrl) {
+  const W = 720;
+  const H = 1120;
+  const cv = document.createElement('canvas');
+  cv.width = W;
+  cv.height = H;
+  const g = cv.getContext('2d');
+  const font = (w, px) => `${w} ${px}px Inter, system-ui, sans-serif`;
+  g.fillStyle = '#0F0F10';
+  g.fillRect(0, 0, W, H);
+  g.fillStyle = '#1A1A1C';
+  g.beginPath();
+  g.roundRect(32, 32, W - 64, H - 64, 32);
+  g.fill();
+
+  const logo = await new Promise((res) => {
+    const img = new Image();
+    img.onload = () => res(img);
+    img.onerror = () => res(null);
+    img.src = `${import.meta.env.BASE_URL}iris-mark.png`;
+  });
+  if (logo) g.drawImage(logo, 72, 72, 64, 64);
+  g.fillStyle = '#FFFFFF';
+  g.font = font(800, 34);
+  g.fillText('Iris', 152, 114);
+  g.fillStyle = '#A1A1AA';
+  g.font = font(600, 20);
+  g.fillText('Comprobante de envío', 152, 140);
+  g.textAlign = 'right';
+  g.fillText(`#${t.id}`, W - 72, 114);
+  g.textAlign = 'left';
+
+  g.fillStyle = '#A1A1AA';
+  g.font = font(600, 22);
+  g.fillText(`${name(t.recipient)} recibe`, 72, 220);
+  g.fillStyle = '#4ADE80';
+  g.font = font(800, 64);
+  g.fillText(t.amountMXN ? ch.fmtMXN(t.amountMXN) : ch.fmtUSD(t.amountUSD), 72, 292);
+  g.fillStyle = '#FFFFFF';
+  g.font = font(700, 22);
+  g.fillText(STATUS_ES[t.statusName] ?? t.statusName, 72, 336);
+
+  const rate = t.amountMXN && t.amountUSD ? (t.amountMXN * ch.RATE_SCALE) / t.amountUSD : 0n;
+  const rows = [
+    ['Envía', name(t.sender)],
+    ['Recibe', name(t.recipient)],
+    ['Monto enviado', `${ch.fmtUSD(t.amountUSD)} USD`],
+    ['Tipo de cambio', rate ? `1 USD = ${ch.fmtRate(rate)} MXN` : '—'],
+    ['Comisión', '$0.00'],
+    ['Folio SPEI', t.folio || '—'],
+    ['Fecha', t.createdAt ? new Date(Number(t.createdAt) * 1000).toLocaleString('es-MX') : '—'],
+  ];
+  let y = 400;
+  g.strokeStyle = '#27272A';
+  g.lineWidth = 2;
+  for (const [k, v] of rows) {
+    g.beginPath();
+    g.moveTo(72, y - 34);
+    g.lineTo(W - 72, y - 34);
+    g.stroke();
+    g.fillStyle = '#A1A1AA';
+    g.font = font(500, 22);
+    g.fillText(k, 72, y);
+    g.fillStyle = '#FFFFFF';
+    g.font = font(600, 22);
+    g.textAlign = 'right';
+    g.fillText(String(v), W - 72, y);
+    g.textAlign = 'left';
+    y += 58;
+  }
+
+  if (proofUrl) {
+    const qr = await QRCode.toDataURL(proofUrl, { margin: 1, width: 200 });
+    const img = await new Promise((res) => {
+      const i = new Image();
+      i.onload = () => res(i);
+      i.src = qr;
+    });
+    g.fillStyle = '#FFFFFF';
+    g.beginPath();
+    g.roundRect(72, y, 176, 176, 16);
+    g.fill();
+    g.drawImage(img, 80, y + 8, 160, 160);
+    g.fillStyle = '#A1A1AA';
+    g.font = font(500, 20);
+    g.fillText('Escanéalo para ver el registro', 272, y + 70);
+    g.fillText('público en la blockchain.', 272, y + 98);
+  }
+  g.fillStyle = '#63636B';
+  g.font = font(500, 18);
+  g.fillText('Comisión 0% · Reglas públicas en un contrato inteligente', 72, H - 72);
+
+  const blob = await new Promise((res) => cv.toBlob(res, 'image/png'));
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = `iris-comprobante-${t.id}.png`;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 2000);
+}
+
+/// Notifications derived from the account's own movements (no server: the blockchain is the source).
+function notificationsFor(rows, me, name) {
+  const out = [];
+  for (const t of rows) {
+    const amount = t.amountMXN ? ch.fmtMXN(t.amountMXN) : ch.fmtUSD(t.amountUSD);
+    if (t.recipient === me) {
+      if (['Paid', 'Confirmed'].includes(t.statusName)) out.push({ t, icon: 'receive', title: `Recibiste ${amount}`, body: `De ${name(t.sender)}` });
+      else if (['Reserved', 'Assigned'].includes(t.statusName)) out.push({ t, icon: 'bell', title: 'Te están enviando dinero', body: `${name(t.sender)} te envió ${ch.fmtUSD(t.amountUSD)}` });
+    } else if (t.sender === me) {
+      const by = {
+        Reserved: ['send', 'Envío creado', 'Esperando confirmación de tu Zelle'],
+        Assigned: ['bolt', 'Tu dinero va en camino', `Para ${name(t.recipient)}`],
+        Paid: ['receive', 'Depositado', `${name(t.recipient)} ya tiene ${amount}`],
+        Confirmed: ['shield', 'Entregado', `${name(t.recipient)} confirmó que recibió ${amount}`],
+        Expired: ['alert', 'Reserva caducada', 'No se cobró nada'],
+        Disputed: ['alert', 'Envío en revisión', `${name(t.recipient)} dice que no le llegó`],
+      }[t.statusName];
+      if (by) out.push({ t, icon: by[0], title: by[1], body: by[2] });
+    }
+  }
+  return out;
+}
+// "Read" marker per account: the notifications seen last time (id + status).
+const seenKey = (me) => `iris.seen.${me}`;
+const notifSig = (n) => `${n.t.id}:${n.t.status}`;
+
+function Avisos({ ctx, role, link }) {
+  const { c, state } = ctx;
+  const me = c.addr[role];
+  const [list, setList] = useState(null);
+  const changes = `${state.nextId}:${state.transfers.map((t) => t.status).join('')}`;
+  useEffect(() => {
+    let alive = true;
+    ch.getMovements(c, me, { limit: 30 })
+      .then((l) => alive && setList(l))
+      .catch(() => alive && setList([]));
+    return () => {
+      alive = false;
+    };
+  }, [c, me, changes]);
+  const name = useNames(c, (list ?? []).flatMap((t) => [t.sender, t.recipient]));
+  const items = list ? notificationsFor(list, me, name) : [];
+  const [seen] = useState(() => new Set(LS.get(seenKey(me)) ?? []));
+  // Opening the inbox marks everything as read (new ones stay highlighted during this visit).
+  useEffect(() => {
+    if (list) LS.set(seenKey(me), items.map(notifSig));
+  }, [list, me]);
+
   return (
     <div className="screen">
-      <h2>Registra tu clave para recibir</h2>
-      <p className="muted">Una sola vez. Quien te envíe dinero usará tu alias, tu CLABE o tu código QR.</p>
-      <label>
-        Alias
-        <input value={alias} onChange={(e) => setAlias(e.target.value.trim().toLowerCase())} placeholder="ej. sofia" />
-      </label>
-      <label>
-        CLABE (18 dígitos) <Simulado />
-        <input inputMode="numeric" value={clabe} onChange={(e) => setClabe(e.target.value.replace(/\D/g, '').slice(0, 18))} />
-      </label>
-      <button className="primary" disabled={!!busy || !ok} onClick={() => run('Registrando tu clave', () => ch.send(c, 'nieta', 'remesa', 'registerKey', [alias, clabe]))}>
-        Registrar
-      </button>
+      <h2>Avisos</h2>
+      {list === null && <Skeleton rows={4} />}
+      {list && items.length === 0 && <Empty icon="bell" title="Sin avisos por ahora" hint="Aquí te avisamos cuando tu dinero avance o te llegue un envío." />}
+      <ul className="moves">
+        {items.map((n) => (
+          <li key={notifSig(n)}>
+            <a href={`#${link('movimientos')}/${n.t.id}`} className={`move${seen.has(notifSig(n)) ? '' : ' unread'}`}>
+              <span className={`move-icon ${n.icon === 'receive' ? 'in' : ''}`} aria-hidden="true">
+                <Icon name={n.icon} size={18} />
+              </span>
+              <span className="move-main">
+                <span className="move-title">{n.title}</span>
+                <small className="muted">
+                  {n.body} · {fmtDate(n.t.createdAt)}
+                </small>
+              </span>
+              {!seen.has(notifSig(n)) && <span className="dot-new" aria-label="Nuevo" />}
+            </a>
+          </li>
+        ))}
+      </ul>
+    </div>
+  );
+}
+
+const FAQ = [
+  ['¿Cuánto cuesta enviar?', 'Nada: la comisión es 0%. Los cajeros ganan solo un pequeño margen en el tipo de cambio, con un tope público de 1.5% bajo la referencia de Banxico, y siempre lo ves antes de enviar.'],
+  ['¿Cuánto tarda en llegar?', 'Normalmente minutos. En cuanto la cajera confirma tu Zelle, un cajero en México deposita por SPEI y tú ves cada paso en el seguimiento.'],
+  ['¿Cuánto puedo enviar?', null], // filled with the live max
+  ['¿Es seguro?', 'Antes de que pagues, la garantía del cajero queda bloqueada en un contrato con reglas públicas. Si un cajero no cumple, se reasigna tu envío y pierde reputación. Nadie puede mover tu dinero fuera de esas reglas.'],
+  ['¿Quién ve mis datos?', 'Tu @usuario, nombre y descripción son públicos. Tu CLABE se guarda cifrada (solo los cajeros aprobados la leen para depositarte) y tus contactos se quedan en tu dispositivo.'],
+  ['¿Qué pasa si no me llega?', 'En la pantalla Recibir toca «No me llegó». El envío queda en revisión y los fondos se congelan hasta resolverlo.'],
+  ['¿Qué es el tipo de cambio garantizado?', 'Al confirmar tu envío, el tipo de cambio queda apartado 15 minutos mientras pagas por Zelle. Si la cajera no confirma a tiempo, la reserva caduca y no se cobra nada.'],
+];
+
+function AyudaPage({ ctx }) {
+  const { state } = ctx;
+  const maxNow = state.us.maxAmount < state.mx.maxAmount ? state.us.maxAmount : state.mx.maxAmount;
+  return (
+    <div className="screen">
+      <h2>Ayuda</h2>
+      <p className="muted">Respuestas rápidas sobre cómo funciona Iris.</p>
+      <div className="faq">
+        {FAQ.map(([q, a]) => (
+          <details key={q}>
+            <summary>
+              {q}
+              <Icon name="chevron" size={16} />
+            </summary>
+            <p>{a ?? `Hasta ${ch.fmtUSD(maxNow)} por envío con los cajeros disponibles ahora. Si necesitas más, divídelo en varios envíos. Cada cajero publica su propio máximo.`}</p>
+          </details>
+        ))}
+      </div>
+      <div className="card">
+        <strong>Límites de hoy</strong>
+        <div className="row">
+          <span>Máximo por envío</span>
+          <span>{ch.fmtUSD(maxNow)}</span>
+        </div>
+        <div className="row">
+          <span>Reservas abiertas a la vez</span>
+          <span>3</span>
+        </div>
+        <div className="row">
+          <span>Tipo garantizado</span>
+          <span>15 minutos</span>
+        </div>
+        <div className="row">
+          <span>Comisión</span>
+          <span className="ok">$0.00</span>
+        </div>
+      </div>
+      <Ayuda />
+    </div>
+  );
+}
+
+// ---------- sign-up and profile ----------
+
+// Photos already resolved in this session (CID or Host key -> image URL).
+const photoCache = new Map();
+
+/// Image URL for a profile photo: this browser's copy (local demo / just uploaded) or, inside the Polkadot App,
+/// the bytes read from Bulletin through the Host. There is no public gateway for Bulletin, so in a normal browser a
+/// photo uploaded from another device falls back to the initials.
+function usePhoto(id) {
+  const [src, setSrc] = useState(() => (id ? photoCache.get(id) ?? photo.localGet(id) : null));
+  useEffect(() => {
+    if (!id) return setSrc(null);
+    const known = photoCache.get(id) ?? photo.localGet(id);
+    if (known) return setSrc(known);
+    setSrc(null);
+    if (!photo.isHostKey(id)) return;
+    let alive = true;
+    import('./host.js')
+      .then((m) => m.bulletinLookup(id))
+      .then((bytes) => {
+        if (!bytes) return;
+        const url = URL.createObjectURL(new Blob([bytes], { type: 'image/jpeg' }));
+        photoCache.set(id, url);
+        if (alive) setSrc(url);
+      })
+      .catch(() => {});
+    return () => {
+      alive = false;
+    };
+  }, [id]);
+  return src;
+}
+
+function Avatar({ profile, size = 56, src: override }) {
+  const src = usePhoto(override ? null : profile?.avatarCid) ?? override;
+  const style = { width: size, height: size, fontSize: size * 0.38 };
+  if (src) return <img className="avatar photo" src={src} style={style} alt="" />;
+  return (
+    <div className="avatar" style={style} aria-hidden="true">
+      {ch.initials(profile)}
+    </div>
+  );
+}
+
+/// Saves the picked photo and returns its id for the profile: inside the Polkadot App it goes to Bulletin through the
+/// Host (id = the Host's preimage key); on the local demo it stays in this browser under its real CID (simulated).
+async function savePhoto(c, role, picked) {
+  if (c.host?.[role]) {
+    const m = await import('./host.js');
+    const id = await m.bulletinUpload(picked.bytes);
+    photo.localPut(id, picked.dataUrl); // show it right away on this device
+    return id;
+  }
+  const id = await photo.localCid(picked.bytes);
+  photo.localPut(id, picked.dataUrl);
+  return id;
+}
+
+/// Guided sign-up in steps, saved with ONE signature (Remesa.setProfile). Also used to edit the profile.
+/// needClabe: the CLABE step is required (to receive money). Otherwise it is offered as optional.
+function Registro({ ctx, role, profile, needClabe, hasClabe, onDone, onCancel, onSkip }) {
+  const { c, busy, run } = ctx;
+  const editing = !!profile?.username;
+  const [step, setStep] = useState(0);
+  const [username, setUsername] = useState(profile?.username ?? '');
+  const [name, setName] = useState(profile?.name ?? '');
+  const [description, setDescription] = useState(profile?.description ?? '');
+  const [avatarCid, setAvatarCid] = useState(profile?.avatarCid ?? '');
+  const [picked, setPicked] = useState(null); // { bytes, dataUrl } chosen but not uploaded yet
+  const [photoErr, setPhotoErr] = useState(null);
+  const fileRef = useRef(null);
+  const pickPhoto = async (e) => {
+    const f = e.target.files?.[0];
+    e.target.value = '';
+    if (!f) return;
+    setPhotoErr(null);
+    try {
+      setPicked(await photo.squareJpeg(f));
+    } catch {
+      setPhotoErr(ERROR_ES.PhotoUnreadable);
+    }
+  };
+  const [clabe, setClabe] = useState('');
+  const [avail, setAvail] = useState(null); // null: checking | 'free' | 'mine' | 'taken'
+
+  const problem = ch.usernameProblem(username);
+  useEffect(() => {
+    setAvail(null);
+    if (problem) return;
+    let alive = true;
+    // Wait until the user stops typing, then ask the contract who owns that name.
+    const t = setTimeout(() => {
+      ch.resolveUsername(c, username)
+        .then((owner) => {
+          if (!alive) return;
+          if (owner === ZERO) setAvail('free');
+          else setAvail(owner === c.addr[role] ? 'mine' : 'taken');
+        })
+        .catch(() => {});
+    }, 400);
+    return () => {
+      alive = false;
+      clearTimeout(t);
+    };
+  }, [c, role, username, problem]);
+
+  const showClabe = needClabe || !hasClabe;
+  const steps = ['Usuario', 'Perfil', ...(showClabe ? ['Cuenta bancaria'] : [])];
+  const last = step === steps.length - 1;
+
+  const clabeOk = ch.clabeValid(clabe);
+  const bank = clabe.length >= 3 ? ch.bankOf(clabe) : null;
+  let clabeMsg = null;
+  if (clabe.length > 0 && clabe.length < 18) clabeMsg = <small className="muted">Faltan {18 - clabe.length} dígitos{bank ? ` · ${bank}` : ''}</small>;
+  else if (clabe.length === 18) clabeMsg = clabeOk ? <small className="ok">✔ CLABE válida{bank ? ` · ${bank}` : ''}</small> : <small className="bad">✖ Esta CLABE no es válida. Revisa los dígitos.</small>;
+
+  // Why "Siguiente" is disabled, in plain words, instead of a silent grey button.
+  let blocker = null;
+  if (step === 0) {
+    if (!username) blocker = 'Escribe un nombre de usuario.';
+    else if (problem) blocker = problem + '.';
+    else if (avail === null) blocker = 'Revisando si está disponible…';
+    else if (avail === 'taken') blocker = 'Ese usuario ya lo tiene alguien más.';
+  }
+  if (showClabe && step === 2) {
+    if (needClabe && !clabeOk) blocker = 'Escribe una CLABE válida de 18 dígitos.';
+    else if (clabe && !clabeOk) blocker = 'Corrige la CLABE o déjala vacía.';
+  }
+
+  const save = async () => {
+    const tx = await run(editing ? 'Guardando tu perfil' : 'Creando tu cuenta', () =>
+      (async () => {
+        const ref = clabeOk ? await ch.sealClabe(clabe, await ch.bankKey(c)) : '';
+        const photoId = picked ? await savePhoto(c, role, picked) : avatarCid.trim();
+        const hash = await ch.send(c, role, 'remesa', 'setProfile', [username, name.trim(), description.trim(), photoId, ref]);
+        if (clabeOk) LS.set(myClabeKey(c.addr[role]), clabe);
+        return hash;
+      })(),
+    );
+    if (tx) onDone?.();
+  };
+  const next = (e) => {
+    e.preventDefault();
+    if (blocker || busy) return;
+    if (last) save();
+    else setStep(step + 1);
+  };
+
+  return (
+    <form className="screen" onSubmit={next}>
+      <div className="steps" aria-label={`Paso ${step + 1} de ${steps.length}`}>
+        {steps.map((s, i) => (
+          <div key={s} className={`step${i < step ? ' done' : ''}${i === step ? ' now' : ''}`}>
+            <span className="bar-fill" />
+            <small>{s}</small>
+          </div>
+        ))}
+      </div>
+
+      {step === 0 && (
+        <>
+          <h2>{editing ? 'Tu nombre de usuario' : 'Crea tu cuenta'}</h2>
+          <p className="muted">
+            {editing ? 'Puedes cambiarlo; el anterior quedará libre.' : 'Así te encontrarán para enviarte dinero. No necesitas saber nada de cripto.'}
+          </p>
+          <label>
+            Nombre de usuario
+            <div className="at-input">
+              <span>@</span>
+              <input
+                autoFocus
+                autoCapitalize="none"
+                autoComplete="username"
+                spellCheck={false}
+                value={username}
+                onChange={(e) => setUsername(ch.normalizeUsername(e.target.value))}
+                placeholder="maria_lopez"
+              />
+            </div>
+            {username && !problem && avail === 'free' && <small className="ok">✔ @{username} está disponible</small>}
+            {username && !problem && avail === 'mine' && <small className="ok">✔ Es tu usuario actual</small>}
+            {username && !problem && avail === 'taken' && <small className="bad">✖ @{username} ya está ocupado</small>}
+            {(!username || problem) && <small className="muted">3 a 32 caracteres: letras, números y _ . Empieza con una letra.</small>}
+          </label>
+        </>
+      )}
+
+      {step === 1 && (
+        <>
+          <h2>Tu perfil</h2>
+          <p className="muted">Opcional. Ayuda a que quien te envía dinero sepa que eres tú.</p>
+          <p className="privacy-note"><Icon name="eye" size={16} /> Tu @usuario, nombre y descripción son <strong>públicos</strong> en la blockchain. Usa solo lo que quieras compartir.</p>
+          <div className="photo-picker">
+            <button type="button" className="photo-btn" onClick={() => fileRef.current?.click()} aria-label="Elegir foto de perfil">
+              <Avatar profile={{ name, username, avatarCid }} size={88} src={picked?.dataUrl} />
+              <span className="photo-badge" aria-hidden="true">
+                <Icon name="user" size={14} />
+              </span>
+            </button>
+            <div className="photo-side">
+              <strong>{name.trim() || `@${username}`}</strong>
+              <div className="muted">@{username}</div>
+              <span className="photo-actions">
+                <button type="button" className="small-btn" onClick={() => fileRef.current?.click()}>
+                  {picked || avatarCid ? 'Cambiar foto' : 'Elegir foto'}
+                </button>
+                {(picked || avatarCid) && (
+                  <button type="button" className="link small" onClick={() => (setPicked(null), setAvatarCid(''))}>
+                    Quitar
+                  </button>
+                )}
+              </span>
+            </div>
+            <input ref={fileRef} type="file" accept="image/*" hidden onChange={pickPhoto} />
+          </div>
+          {photoErr && <small className="bad">{photoErr}</small>}
+          {picked && (
+            <small className="muted">
+              Lista: {Math.round(picked.bytes.length / 1024)} KB, {photo.PHOTO_SIZE}×{photo.PHOTO_SIZE} JPEG.{' '}
+              {c.host?.[role] ? 'Se guardará en Bulletin al terminar.' : <>Se guardará al terminar <Simulado /></>}
+            </small>
+          )}
+          <label>
+            Nombre
+            <input autoFocus value={name} maxLength={64} onChange={(e) => setName(e.target.value)} placeholder="María López" autoComplete="name" />
+          </label>
+          <label>
+            Descripción <span className="count">{description.length}/280</span>
+            <textarea className="desc" rows={3} maxLength={280} value={description} onChange={(e) => setDescription(e.target.value)} placeholder="Ej. Recibo el apoyo de mi familia en Texas" />
+          </label>
+          <p className="privacy-note">
+            <Icon name="eye" size={16} /> Tu foto es <strong>pública</strong>: se guarda en Bulletin y cualquiera con su CID puede verla. Bulletin conserva los archivos unas 2 semanas.
+          </p>
+          <details className="help">
+            <summary>Opciones avanzadas · pegar un CID</summary>
+            <label>
+              CID de una foto que ya está en Bulletin
+              <input className="mono" value={avatarCid} maxLength={128} onChange={(e) => (setPicked(null), setAvatarCid(e.target.value.trim()))} placeholder="bafk… o 0x…" />
+            </label>
+          </details>
+        </>
+      )}
+
+      {showClabe && step === 2 && (
+        <>
+          <h2>¿Dónde recibes tu dinero?</h2>
+          <p className="muted">
+            {needClabe ? 'Tu CLABE de 18 dígitos. La encuentras en la app de tu banco.' : 'Opcional: solo si también quieres recibir dinero. Puedes agregarla después.'}
+          </p>
+          <label>
+            CLABE <Simulado />
+            <input autoFocus inputMode="numeric" autoComplete="off" className="mono" value={clabe} onChange={(e) => setClabe(e.target.value.replace(/\D/g, '').slice(0, 18))} placeholder="012 180 00123456789 9" />
+            {clabeMsg}
+          </label>
+          <p className="privacy-note"><Icon name="lock" size={16} /> Tu CLABE se guarda <strong>cifrada</strong>: nadie puede verla en la blockchain. Solo los cajeros aprobados la leen para depositarte. Quien te envía dinero solo necesita tu @usuario.</p>
+        </>
+      )}
+
+      {blocker && <small className="muted">{blocker}</small>}
+      <div className="actions">
+        {step > 0 ? (
+          <button type="button" onClick={() => setStep(step - 1)}>
+            Atrás
+          </button>
+        ) : (
+          onCancel && (
+            <button type="button" onClick={onCancel}>
+              Cancelar
+            </button>
+          )
+        )}
+        <button type="submit" className="primary" disabled={!!busy || !!blocker}>
+          {last ? (editing ? 'Guardar cambios' : 'Crear mi cuenta') : step === 1 && !name && !description && !picked && !avatarCid ? 'Omitir' : 'Siguiente'}
+        </button>
+      </div>
+      {last && <small className="muted center">Se guarda en la blockchain con una sola firma.</small>}
+      {onSkip && step === 0 && (
+        <button type="button" className="link" onClick={onSkip}>
+          Ahora no
+        </button>
+      )}
+    </form>
+  );
+}
+
+/// The connected account: profile, the wallet behind the username, and edit.
+function Perfil({ ctx, roles }) {
+  const { c, state } = ctx;
+  const [role, setRole] = useState(roles[0]);
+  const [editing, setEditing] = useState(false);
+  const [copied, setCopied] = useState(false);
+  const p = state.profiles[role];
+  const address = c.addr[role];
+  const clabe = myClabe(ctx, role);
+  const hasBank = role === 'nieta' ? state.hasBank : !!clabe;
+
+  const picker = roles.length > 1 && (
+    <div className="chips" role="tablist">
+      {roles.map((r) => (
+        <button key={r} role="tab" aria-selected={r === role} className={r === role ? 'on' : ''} onClick={() => (setRole(r), setEditing(false))}>
+          {ROLE_ES[r]}
+        </button>
+      ))}
+    </div>
+  );
+
+  if (!p.username || editing)
+    return (
+      <div className="stack">
+        {picker}
+        <Registro key={role} ctx={ctx} role={role} profile={p} hasClabe={hasBank} onDone={() => setEditing(false)} onCancel={p.username ? () => setEditing(false) : undefined} />
+      </div>
+    );
+
+  const copy = () => {
+    navigator.clipboard?.writeText(address).then(() => {
+      setCopied(true);
+      setTimeout(() => setCopied(false), 1500);
+    });
+  };
+
+  return (
+    <div className="stack">
+      {picker}
+      <div className="screen">
+        <div className="profile-preview big">
+          <Avatar profile={p} size={72} />
+          <div>
+            <h2>{p.name || `@${p.username}`}</h2>
+            <div className="muted">@{p.username}</div>
+          </div>
+        </div>
+        {p.description && <p>{p.description}</p>}
+        <div className="card">
+          <div className="card-head">
+            <strong>Billetera conectada</strong>
+            <span className="ok">● activa</span>
+          </div>
+          <div className="row">
+            <span>Usuario</span>
+            <strong>@{p.username}</strong>
+          </div>
+          <div className="row">
+            <span>Dirección</span>
+            <button type="button" className="link mono" onClick={copy} title={address}>
+              {copied ? 'Copiada ✔' : short(address)}
+            </button>
+          </div>
+          {clabe && (
+            <div className="row">
+              <span>CLABE</span>
+              <span className="mono">
+                {clabe}
+                {ch.bankOf(clabe) ? ` · ${ch.bankOf(clabe)}` : ''}
+              </span>
+            </div>
+          )}
+          <small className="muted">Para enviarte dinero, basta con que escriban @{p.username}.</small>
+        </div>
+        <button onClick={() => setEditing(true)}>Editar perfil</button>
+      </div>
     </div>
   );
 }
@@ -824,11 +2980,12 @@ function Recibido({ ctx }) {
   // QR the sender scans to fill in the recipient key. Prefix "remesa:" tells our scanner it is ours.
   const [myQr, setMyQr] = useState(null);
 
-  // The CLABE always resolves to this recipient, so the QR works for whoever is signed in (demo nieta or the phone's account).
+  // The QR carries the public @username, never the CLABE (that one is private and encrypted).
   useEffect(() => {
-    if (!state.clabe) return setMyQr(null);
-    QRCode.toDataURL(`${ch.QR_PREFIX}${state.clabe}`, { margin: 1, width: 160 }).then(setMyQr);
-  }, [state.clabe]);
+    const u = state.profiles.nieta.username;
+    if (!u) return setMyQr(null);
+    QRCode.toDataURL(`${ch.QR_PREFIX}${u}`, { margin: 1, width: 160 }).then(setMyQr);
+  }, [state.profiles.nieta.username]);
 
   useEffect(() => {
     setPaidTx(null);
@@ -842,7 +2999,7 @@ function Recibido({ ctx }) {
   }, [paidTx]);
 
   // After all hooks: React needs the same hook count on every render, before and after registering.
-  if (!state.clabe) return <RegistrarClave ctx={ctx} />;
+  if (!state.hasBank) return <Registro ctx={ctx} role="nieta" profile={state.profiles.nieta} needClabe />;
 
   return (
     <div className="screen">
@@ -852,7 +3009,7 @@ function Recibido({ ctx }) {
         </div>
         <div className="muted">Saldo disponible</div>
         <div className="amount">{ch.fmtMXN(state.mxnBalance)}</div>
-        <div className="mono muted">CLABE {state.clabe}</div>
+        <div className="mono muted">{myClabe(ctx, 'nieta') ? maskClabe(myClabe(ctx, 'nieta')) : 'CLABE registrada · cifrada'}</div>
       </div>
 
       <div className="card">
@@ -867,7 +3024,11 @@ function Recibido({ ctx }) {
 
       {latest && (
         <>
-          {latest.statusName === 'Paid' && <div className="notice">🔔 Recibiste {ch.fmtMXN(latest.amountMXN)}</div>}
+          {latest.statusName === 'Paid' && (
+            <div className="notice with-icon">
+              <Icon name="bell" size={18} /> Recibiste {ch.fmtMXN(latest.amountMXN)}
+            </div>
+          )}
           <div className="receipt">
             <h3>Recibo · envío #{String(latest.id)}</h3>
             <div className="row">
@@ -924,7 +3085,8 @@ function Preparar({ ctx, setCfg }) {
     try {
       const keys = JSON.parse(keysText);
       if (!ch.ROLES.every((r) => /^0x[0-9a-fA-F]{64}$/.test(keys[r] ?? ''))) throw new Error();
-      LS.set('remesa.keys', Object.fromEntries(ch.ROLES.map((r) => [r, keys[r]])));
+      // The cashier network key (bank) travels with the export, so another device can read encrypted CLABEs.
+      LS.set('remesa.keys', { ...Object.fromEntries(ch.ROLES.map((r) => [r, keys[r]])), ...(keys.bank ? { bank: keys.bank } : {}) });
       location.reload();
     } catch {
       alert('Texto inválido: debe ser el JSON exportado con las 4 cuentas.');
@@ -1000,7 +3162,13 @@ function Preparar({ ctx, setCfg }) {
 
       {ready && (
         <>
-          <button className="primary" disabled={!!busy} onClick={() => run('Preparando demo', () => ch.setupDemo(c, (l) => setLog((x) => [...x, l])))}>
+          <button className="primary" disabled={!!busy} onClick={() =>
+              run('Preparando demo', async () => {
+                await ch.setupDemo(c, (l) => setLog((x) => [...x, l]));
+                // setupDemo may create the cashier key: keep it in this browser (testnet only; local lives in local.json).
+                if (cfg.mode === 'testnet') LS.set('remesa.keys', cfg.keys);
+              })
+            }>
             Preparar demo
           </button>
           {log.length > 0 && <pre className="log">{log.join('\n')}</pre>}
