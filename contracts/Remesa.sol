@@ -122,10 +122,12 @@ contract Remesa {
     error InvalidProfile();
     error UsernameTaken();
 
-    constructor(IERC20 token_, uint256 referenceRate_) {
+    /// reporter_: the account that approves cashiers and sets the rates. address(0) = the deployer.
+    /// Lets the contract be deployed from Remix + MetaMask while the app's operator account runs it.
+    constructor(IERC20 token_, uint256 referenceRate_, address reporter_) {
         if (referenceRate_ == 0) revert InvalidAmount();
         token = token_;
-        reporter = msg.sender;
+        reporter = reporter_ == address(0) ? msg.sender : reporter_;
         referenceRate = referenceRate_;
     }
 

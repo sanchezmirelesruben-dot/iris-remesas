@@ -85,6 +85,15 @@ const ERROR_ES = {
 const ROLE_ES = { abuelita: 'Abuelita (EE. UU.)', cajeroUS: 'Chelsea · cajera US', cajeroMX: 'Rubén · cajero MX', nieta: 'Nieta (México)' };
 // Home screen switch: just the country of each account.
 const HOME_ROLE_ES = { abuelita: 'EE. UU.', nieta: 'México' };
+// Account switch in Perfil and Movimientos: the same country labels, plus the two cashier accounts.
+const ACCOUNT_ES = { ...HOME_ROLE_ES, cajeroUS: 'Cajero EE. UU.', cajeroMX: 'Cajero México' };
+const ACCOUNT_ORDER = ['abuelita', 'nieta', 'cajeroUS', 'cajeroMX'];
+const byAccountOrder = (roles) => [...roles].sort((a, b) => ACCOUNT_ORDER.indexOf(a) - ACCOUNT_ORDER.indexOf(b));
+// Opens on the account picked in Inicio; picking a user account here also changes Inicio.
+const firstRole = (roles) => (roles.includes(homeRole) ? homeRole : roles[0]);
+const pickRole = (r) => {
+  if (HOME_ROLE_ES[r]) homeRole = r;
+};
 const STATUS_ES = {
   Reserved: 'Reservado',
   Assigned: 'Asignado a cajero MX',
@@ -858,7 +867,6 @@ function Inicio({ ctx, roles, link, start, onExit }) {
   const rows = list ?? [];
   const name = useNames(c, rows.flatMap((t) => [t.sender, t.recipient]));
   const rate = homeRate(state);
-  const firstName = profile.name ? profile.name.split(' ')[0] : profile.username ? `@${profile.username}` : null;
   const book = useContacts(me);
   const [hidden, toggleHidden] = useHideBalance();
   const seen = new Set(LS.get(seenKey(me)) ?? []);
@@ -910,7 +918,7 @@ function Inicio({ ctx, roles, link, start, onExit }) {
         </a>
         <div>
           <small className="muted">{sender ? 'Cuenta para enviar · EE. UU.' : 'Cuenta para recibir · México'}</small>
-          <h2>{firstName ? `Hola, ${firstName}` : 'Hola'}</h2>
+          <h2>Hola</h2>
         </div>
         <a className="bell" href={`#${link('avisos')}`} aria-label={unread ? `Avisos: ${unread} nuevos` : 'Avisos'}>
           <Icon name="bell" size={22} />
@@ -1088,16 +1096,119 @@ function Loader({ label, big }) {
 
 /// Full-screen loading screen shown ONLY while a movement is being signed and confirmed on-chain
 /// (pay, confirm, SPEI, sign-up…). It is the only place with the chomper eating dots.
+/// Loading chomper: a white Pac-Man with a black outline travels along a track eating white pellets.
+/// Canvas + requestAnimationFrame with delta time, so the speed is the same on 60 and 120 Hz screens, and drawn at
+/// devicePixelRatio so the outlines stay sharp. The mouth is synced to the pellets: fully open halfway between two,
+/// closed right on top of one. Eaten pellets pop back in behind it, and it wraps from the right edge to the left one.
+const PAC_MAX_MOUTH = 0.28 * Math.PI;
+
+const easeOutBack = (t) => 1 + 2.70158 * (t - 1) ** 3 + 1.70158 * (t - 1) ** 2;
+
+function PacLoader() {
+  const ref = useRef(null);
+  useEffect(() => {
+    const canvas = ref.current;
+    const ctx = canvas?.getContext('2d');
+    if (!ctx) return;
+    const still = matchMedia('(prefers-reduced-motion: reduce)').matches;
+    const s = { w: 0, h: 0, r: 26, pellet: 6, n: 5, spacing: 60, x: 0, last: 0, raf: 0 };
+
+    const resize = () => {
+      const w = Math.max(200, canvas.clientWidth);
+      const h = Math.max(60, canvas.clientHeight);
+      const dpr = Math.min(window.devicePixelRatio || 1, 3);
+      canvas.width = Math.round(w * dpr);
+      canvas.height = Math.round(h * dpr);
+      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+      const prev = s.w;
+      s.w = w;
+      s.h = h;
+      s.r = Math.min(30, h * 0.34);
+      s.pellet = s.r * 0.2;
+      // A whole number of pellets that divides the width exactly, so the loop has no seam.
+      s.n = Math.max(4, Math.round(w / (s.r * 2.45)));
+      s.spacing = w / s.n;
+      s.x = prev ? (s.x / prev) * w : s.spacing * 0.25;
+    };
+
+    const pac = (x, y, mouth) => {
+      const a = Math.max(0.001, mouth);
+      ctx.beginPath();
+      ctx.moveTo(x, y);
+      ctx.arc(x, y, s.r, a, Math.PI * 2 - a, false);
+      ctx.closePath();
+      ctx.fill();
+      ctx.stroke();
+    };
+
+    const draw = () => {
+      const { w, h, x, r, n, spacing } = s;
+      const y = h / 2;
+      ctx.clearRect(0, 0, w, h); // transparent: the loading screen's own background shows through (light and dark)
+      ctx.fillStyle = '#FFFFFF';
+      ctx.strokeStyle = '#000000';
+      ctx.lineJoin = 'round';
+      ctx.lineCap = 'round';
+
+      // Pellets first, so each one disappears inside the mouth as it closes.
+      const hideFor = Math.max(r * 2.2, w * 0.22);
+      const popFor = Math.max(r * 2, w * 0.14);
+      ctx.lineWidth = r >= 26 ? 2.6 : 2.2;
+      for (let i = 0; i < n; i++) {
+        const px = (i + 0.5) * spacing;
+        const ahead = (((px - x) % w) + w) % w; // distance still to travel to this pellet
+        const behind = w - ahead; // distance travelled since eating it
+        let scale = 1;
+        if (behind < hideFor) scale = 0;
+        else if (behind < hideFor + popFor) scale = Math.max(0, easeOutBack((behind - hideFor) / popFor));
+        if (scale <= 0.01) continue;
+        ctx.beginPath();
+        ctx.arc(px, y, s.pellet * scale, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.stroke();
+      }
+
+      // Mouth: closed on a pellet center, wide open halfway to the next one.
+      const openness = 0.5 * (1 - Math.cos(((x - spacing * 0.5) / spacing) * Math.PI * 2));
+      const mouth = PAC_MAX_MOUTH * openness;
+      ctx.lineWidth = r >= 26 ? 3.2 : 2.8;
+      const margin = r + 4;
+      pac(x, y, mouth);
+      if (x + margin > w) pac(x - w, y, mouth); // leaving on the right: also entering on the left
+      if (x - margin < 0) pac(x + w, y, mouth);
+    };
+
+    const frame = (now) => {
+      if (!s.last) s.last = now;
+      const dt = Math.min(Math.max((now - s.last) / 1000, 0), 0.05); // no jump after the tab was in the background
+      s.last = now;
+      s.x = (s.x + s.w * 0.62 * dt) % s.w; // crosses the track in ~1.6 s
+      draw();
+      s.raf = requestAnimationFrame(frame);
+    };
+
+    resize();
+    if (still) {
+      s.x = s.spacing * 0.35; // reduced motion: one still frame, mouth half open
+      draw();
+    } else {
+      s.raf = requestAnimationFrame(frame);
+    }
+    const onResize = () => (resize(), draw());
+    window.addEventListener('resize', onResize);
+    return () => {
+      cancelAnimationFrame(s.raf);
+      window.removeEventListener('resize', onResize);
+    };
+  }, []);
+  return <canvas ref={ref} className="pac-canvas" aria-hidden="true" />;
+}
+
 function BusyOverlay({ title, hint }) {
   return (
     <div className="loading-screen" role="alertdialog" aria-live="polite" aria-label={title}>
       <div className="ls-inner">
-        <span className="pac-wrap" aria-hidden="true">
-          <span className="pac-dots" />
-          <span className="pac">
-            <span className="pac-eye" />
-          </span>
-        </span>
+        <PacLoader />
         <h2>{title}…</h2>
         <p className="muted">{hint}</p>
         <small className="ls-note">No cierres la app. Esto tarda unos segundos.</small>
@@ -2047,7 +2158,7 @@ function MoveItem({ t, me, name, href }) {
 
 function Movimientos({ ctx, roles, ticketId, path }) {
   const { c, state } = ctx;
-  const [role, setRole] = useState(roles[0]);
+  const [role, setRole] = useState(() => firstRole(roles));
   const [list, setList] = useState(null);
   const [filter, setFilter] = useState('all');
   const me = c.addr[role];
@@ -2067,10 +2178,10 @@ function Movimientos({ ctx, roles, ticketId, path }) {
   if (ticketId) return <Ticket ctx={ctx} id={BigInt(ticketId)} me={me} />;
 
   const picker = roles.length > 1 && (
-    <div className="chips" role="tablist">
-      {roles.map((r) => (
-        <button key={r} role="tab" aria-selected={r === role} className={r === role ? 'on' : ''} onClick={() => (setRole(r), setList(null))}>
-          {ROLE_ES[r]}
+    <div className="chips scroll" role="tablist" aria-label="Cuenta">
+      {byAccountOrder(roles).map((r) => (
+        <button key={r} role="tab" aria-selected={r === role} className={r === role ? 'on' : ''} onClick={() => (pickRole(r), setRole(r), setList(null))}>
+          {ACCOUNT_ES[r]}
         </button>
       ))}
     </div>
@@ -2108,7 +2219,7 @@ function Movimientos({ ctx, roles, ticketId, path }) {
             <strong>{done}</strong>
           </div>
         </div>
-        <div className="chips">
+        <div className="chips scroll">
           {[
             ['all', 'Todos'],
             ['active', 'En curso'],
@@ -2929,7 +3040,7 @@ function Registro({ ctx, role, profile, needClabe, hasClabe, onDone, onCancel, o
 /// The connected account: profile, the wallet behind the username, and edit.
 function Perfil({ ctx, roles }) {
   const { c, state } = ctx;
-  const [role, setRole] = useState(roles[0]);
+  const [role, setRole] = useState(() => firstRole(roles));
   const [editing, setEditing] = useState(false);
   const [copied, setCopied] = useState(false);
   const p = state.profiles[role];
@@ -2938,10 +3049,10 @@ function Perfil({ ctx, roles }) {
   const hasBank = role === 'nieta' ? state.hasBank : !!clabe;
 
   const picker = roles.length > 1 && (
-    <div className="chips" role="tablist">
-      {roles.map((r) => (
-        <button key={r} role="tab" aria-selected={r === role} className={r === role ? 'on' : ''} onClick={() => (setRole(r), setEditing(false))}>
-          {ROLE_ES[r]}
+    <div className="chips scroll" role="tablist" aria-label="Cuenta">
+      {byAccountOrder(roles).map((r) => (
+        <button key={r} role="tab" aria-selected={r === role} className={r === role ? 'on' : ''} onClick={() => (pickRole(r), setRole(r), setEditing(false))}>
+          {ACCOUNT_ES[r]}
         </button>
       ))}
     </div>
@@ -3189,7 +3300,18 @@ function Preparar({ ctx, setCfg }) {
             </a>{' '}
             (Paseo → Asset Hub 1000) para la abuelita: <code className="mono">{c.addr.abuelita}</code>
           </p>
-          <p>2. Despliega los contratos desde aquí (firma la abuelita y queda como reporter), o pega direcciones ya desplegadas:</p>
+          <p>2. Despliega los contratos desde aquí (firma la abuelita y queda como reporter), o con Remix + MetaMask y pega las direcciones abajo.</p>
+          <details className="help">
+            <summary>Desplegar con Remix</summary>
+            <p>
+              Compilador <strong>0.8.28</strong>, sin optimizador. Entorno <strong>Injected Provider - MetaMask</strong> en la red 420420417. Despliega primero{' '}
+              <code>MockUSD</code> y luego <code>Remesa</code> con estos datos:
+            </p>
+            <div className="row"><span>token_</span><code className="mono">la dirección de MockUSD</code></div>
+            <div className="row"><span>referenceRate_</span><code className="mono">{String(ch.DEMO.referenceRate)}</code></div>
+            <div className="row"><span>reporter_</span><code className="mono">{c.addr.abuelita}</code></div>
+            <small className="muted">reporter_ es la cuenta que administra (aprueba cajeros, publica la llave de cifrado). Debe ser la abuelita de este navegador para que "Preparar demo" funcione.</small>
+          </details>
           <button className={ready ? '' : 'primary'} disabled={!!busy} onClick={deploy}>
             Desplegar contratos
           </button>

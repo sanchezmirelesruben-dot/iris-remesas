@@ -68,8 +68,12 @@ cada cajero publica dos precios. Reequilibra el inventario de los cajeros sin ex
 ## Stack (decidido, no proponer otro)
 
 - **Red**: la red de pruebas de Polkadot que nos da la escuela. Respaldo: Polkadot Hub TestNet (Paseo),
-  chain ID `420420417`, token PAS, RPC `https://services.polkadothub-rpc.com/testnet`,
+  chain ID `420420417`, token PAS, RPC `https://eth-rpc-testnet.polkadot.io`,
   explorador `https://blockscout-testnet.polkadot.io`, faucet `https://faucet.polkadot.io`.
+  (El RPC anterior `https://services.polkadothub-rpc.com/testnet` ya no responde; comprobado 2026-11-27.)
+- **Despliegue actual en la testnet** (Remix + MetaMask, 2026-11-27): `MockUSD`
+  `0x09c152569ba87B49599658858a80775147DbAC0A`, `Remesa` `0x613695C3A134CA04ED0114FDEe3781964c4b3408`
+  (reporter: la cuenta abuelita de la demo). La app las lee de `app/public/testnet.json`.
 - **Wallet / firma**: Polkadot App en PC y teléfono. Cuentas de la demo: abuelita, cajero US, cajero MX, nieta.
 - **Contratos**: Solidity ^0.8.28, escritos, compilados y desplegados en **Remix**. Sin Hardhat ni Foundry.
 - **Frontend**: Vite + React. Conexión según cómo firme la Polkadot App (Product SDK `@parity/product-sdk`,
@@ -96,9 +100,13 @@ ERC-20 de 18 decimales con `mint` abierto (solo demo). Es el dólar digital de j
 - Cajeros: `registerCashier`, `depositCollateral`, `requestWithdraw` / `withdrawCollateral`, `setQuote`, `setActive`.
 - Envíos: `reserve`, `createTransfer` (confirmación del cajero US; bloquea y asigna), `markPaid(id, folio)`,
   `confirm`, `autoRelease`, `dispute`, `reassignOnTimeout`, `expireReservation`.
+- Constructor: `(token_, referenceRate_, reporter_)`. `reporter_` es la cuenta que administra
+  (`address(0)` = quien despliega), para desplegar desde Remix y operar desde la app.
 - Parámetros: `setReferenceRate` (solo `reporter`), `maxSpreadBps`.
 - Reputación por cuenta.
-- Registro de claves: alias o CLABE → `address`.
+- Perfil: `setProfile(username, name, description, avatarCid, bankRef)`; el `username` es la única clave
+  pública para recibir (`username` → `address`). La CLABE nunca es clave: se guarda cifrada en `bankRefOf`
+  con la llave `bankKey` de la red de cajeros.
 - Banco simulado: `mxnBalance[address]` sube al marcar `Paid`.
 - Eventos para cada cambio de estado (el frontend los escucha).
 - `Remesa` mueve fichas de `MockUSD`; en producción solo cambia la dirección del token.

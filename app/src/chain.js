@@ -242,7 +242,7 @@ export async function deployDemo(c, log = console.log) {
     return receipt.contractAddress;
   };
   const usd = await deploy('MockUSD', MockUSD, []);
-  const remesa = await deploy('Remesa', Remesa, [usd, DEMO.referenceRate]);
+  const remesa = await deploy('Remesa', Remesa, [usd, DEMO.referenceRate, '0x0000000000000000000000000000000000000000']);
   return { usd, remesa };
 }
 
