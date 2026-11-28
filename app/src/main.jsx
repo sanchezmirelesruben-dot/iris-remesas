@@ -1,5 +1,12 @@
 import { createRoot } from 'react-dom/client';
 import App from './App.jsx';
+// Inter ships inside the bundle (latin subset covers Spanish): inside the Polkadot App the sandbox lets the app
+// reach nothing but the Host, so a font from Google Fonts would never load.
+import '@fontsource/inter/latin-400.css';
+import '@fontsource/inter/latin-500.css';
+import '@fontsource/inter/latin-600.css';
+import '@fontsource/inter/latin-700.css';
+import '@fontsource/inter/latin-800.css';
 import './styles.css';
 import { applyTheme, savedTheme } from './theme.js';
 

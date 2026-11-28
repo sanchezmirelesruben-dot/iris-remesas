@@ -19,6 +19,7 @@
     "precio": "node --env-file-if-exists=.env.precio scripts/precio.mjs"
   },
   "dependencies": {
+    "@fontsource/inter": "5.3.0",
     "@parity/product-sdk": "0.39.0",
     "@parity/product-sdk-descriptors": "npm:@polkadot-community-foundation/product-sdk-descriptors@0.14.0-pcf.1",
     "jsqr": "1.4.0",

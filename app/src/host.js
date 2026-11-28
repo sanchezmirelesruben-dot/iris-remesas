@@ -1,12 +1,14 @@
 // Signing from inside the Polkadot App (the Host) with the Product SDK 0.39.0.
-// Follows the polkadot-products-devnet skill (references/app-sdk.md, "Flujo completo"). Browser only.
+// Follows the polkadot-products-devnet skill (references/app-sdk.md, "Flujo completo") and the patterns the bootcamp
+// organizers tested in the Polkadot App (BrandonFilth/polkadot-devnet-workshop, game/src/hub/hub.ts, 2026-11-20).
+// Browser only.
 import { createChainClient } from '@parity/product-sdk/chain';
 import { createContract, createContractRuntimeFromClient } from '@parity/product-sdk/contracts';
-import { getPreimageManager, isInsideContainer, requestResourceAllocation } from '@parity/product-sdk/host';
+import { getAccountsProvider, getPreimageManager, getTruApi, isInsideContainer, requestResourceAllocation } from '@parity/product-sdk/host';
 import { SignerManager } from '@parity/product-sdk/wallet';
 import { devnet_asset_hub } from '@parity/product-sdk-descriptors/devnet-asset-hub';
 import { Remesa } from './chain.js';
-import { allocationCode, hostErrorCode } from './permissions.js';
+import { ALLOCATED, NOT_AVAILABLE, REJECTED, allocationCode, hostErrorCode, withRecovery } from './permissions.js';
 
 // Rethrows a Host failure as its short code (the screens explain it); anything else goes through unchanged.
 const asHostError = (e, stage) => {
@@ -16,6 +18,15 @@ const asHostError = (e, stage) => {
 
 // Each role gets its own Product account, so one phone can play both without mixing addresses.
 export const HOST_INDEX = { abuelita: 0, nieta: 1 };
+
+// Signature format ("transaction-extension pipeline"). Since Asset Hub runtime 2005005 (5 Nov 2026) there are two:
+// 0, what SignerAccount.getSigner() uses, charges the fee in PAS, which Product accounts do not have; 1 carries AsPgas
+// and charges it in PGAS, the gas the Host gives the app. We sign with 1 and fall back to 0 for the rest of the
+// session if the Host does not take it (paritytech/product-sdk#339; workshop config.ts TX_EXT_VERSION).
+const PIPELINE_PGAS = 1;
+const PRODUCT_CONTEXT_MS = 3_000;
+const PROVIDER_MS = 10_000;
+const ALLOWANCE_MS = 60_000; // the user may take a while to read the gas prompt
 
 /// "remesa.dot", "remesa.dot.li", "remesa.app.dot.li", "remesa.dev-dot.li", "remesa.app.dev-dot.li" -> "remesa.dot".
 export function productIdFromHost(hostname) {
@@ -27,27 +38,83 @@ const withTimeout = (p, ms, fallback) => Promise.race([p, new Promise((r) => set
 
 export const inHost = () => withTimeout(isInsideContainer().catch(() => false), 3000, false);
 
-/// Connects the role's Product account and asks the Host for PGAS. The Host shows up to three permission prompts.
+/// The app's .dot name as the Host knows it (getProductContext); if the Host does not answer in time, read it from
+/// the URL. Every Product account is derived from this name.
+async function productIdNow() {
+  try {
+    const api = await withTimeout(getTruApi(), PRODUCT_CONTEXT_MS, null);
+    if (api?.system?.getProductContext) {
+      const ctx = await withTimeout(
+        api.system.getProductContext().match(
+          (v) => v,
+          () => null,
+        ),
+        PRODUCT_CONTEXT_MS,
+        null,
+      );
+      if (ctx?.productId) return ctx.productId;
+    }
+  } catch {}
+  return productIdFromHost(location.hostname);
+}
+
+/// Signer for the current pipeline. Pipeline 1 comes from the Host's accounts provider; if that fails we stay on 0.
+async function signerFor(h) {
+  if (h.txExtVersion !== 0) {
+    try {
+      const provider = await withTimeout(getAccountsProvider(), PROVIDER_MS, null);
+      if (!provider) throw new Error('the Host did not hand over its accounts provider');
+      return provider.getProductAccountSigner(
+        { dotNsIdentifier: h.productId, derivationIndex: h.index, publicKey: h.me.publicKey },
+        { txExtVersion: h.txExtVersion },
+      );
+    } catch {
+      h.txExtVersion = 0;
+    }
+  }
+  return h.me.getSigner();
+}
+
+async function bindContract(h) {
+  const signer = await signerFor(h);
+  h.contract = createContract(h.runtime, h.remesa, Remesa.abi, { defaultOrigin: h.me.address, defaultSigner: signer });
+}
+
+/// Prompt 1: link the role's Product account (also used to reconnect after a dropped or stale session).
+async function linkAccount(h) {
+  const manager = new SignerManager({ dappName: h.productId, ss58Prefix: 42, hostTimeout: 30_000, maxRetries: 1, persistence: null });
+  const connected = await manager.connect();
+  if (!connected.ok) throw connected.error;
+  const account = await manager.getProductAccount(h.productId, h.index);
+  if (!account.ok) throw account.error;
+  try {
+    h.manager?.destroy?.();
+  } catch {}
+  h.manager = manager;
+  h.me = account.value;
+  await bindContract(h);
+}
+
+/// Prompt 2: gas allowance (PGAS). The Host answers "ok" even when the user says no: the "no" is inside the outcome.
+async function askGas(h) {
+  const r = await withTimeout(requestResourceAllocation([{ tag: 'SmartContractAllowance', value: { tag: 'Index', value: h.index } }]), ALLOWANCE_MS, null);
+  const outcome = r?.ok ? r.value[0] : null;
+  h.gas = outcome === ALLOCATED || outcome === REJECTED ? outcome : NOT_AVAILABLE;
+  return h.gas;
+}
+
+/// Connects the role's Product account and asks for gas. Like the workshop, the account stays connected whatever the
+/// gas answer is: h.gas tells the screen whether to warn, and a movement that fails for lack of gas asks again.
 export async function connectHost(remesa, role) {
-  const productId = productIdFromHost(location.hostname);
+  const productId = await productIdNow();
   if (!productId) throw new Error(`No reconozco el dominio ${location.hostname}`);
-  const index = HOST_INDEX[role];
+  const h = { remesa, role, productId, index: HOST_INDEX[role], txExtVersion: PIPELINE_PGAS, gas: null };
   try {
     const client = await createChainClient({ chains: { assetHub: devnet_asset_hub } });
-    const runtime = createContractRuntimeFromClient(client.raw.assetHub, devnet_asset_hub, { at: 'best' });
-    const manager = new SignerManager({ dappName: productId, ss58Prefix: 42, hostTimeout: 30_000, maxRetries: 1, persistence: null });
-    // Prompt 1: link the account.
-    const connected = await manager.connect();
-    if (!connected.ok) throw connected.error;
-    const account = await manager.getProductAccount(productId, index);
-    if (!account.ok) throw account.error;
-    const me = account.value;
-    const contract = createContract(runtime, remesa, Remesa.abi, { defaultOrigin: me.address, defaultSigner: me.getSigner() });
-    // Prompt 2: gas allowance. The Host answers "ok" even when the user says no; the "no" is inside the outcome.
-    const gas = await requestResourceAllocation([{ tag: 'SmartContractAllowance', value: { tag: 'Index', value: index } }]);
-    const gasProblem = allocationCode(gas, 'gas');
-    if (gasProblem) throw new Error(gasProblem);
-    return { me, contract, gas: gas.ok ? gas.value[0] : 'NotAvailable' };
+    h.runtime = createContractRuntimeFromClient(client.raw.assetHub, devnet_asset_hub, { at: 'best' });
+    await linkAccount(h);
+    await askGas(h);
+    return h;
   } catch (e) {
     throw asHostError(e, 'connect');
   }
@@ -56,23 +123,33 @@ export async function connectHost(remesa, role) {
 // The contract error name (e.g. "UnknownKey") when the SDK decoded it, else the dispatch error type.
 const revertName = (e) => e?.decoded?.errorName ?? e?.type ?? e?.message ?? String(e);
 
-/// Simulate first (free, gives the revert reason), then sign on the phone. One signature at a time.
-export async function hostSend(h, functionName, args) {
+/// One try: simulate first (free, gives the revert reason), then sign on the phone.
+async function sendOnce(h, functionName, args) {
   const fn = h.contract[functionName];
-  let sent;
-  try {
-    const preview = await fn.query(...args, { origin: h.me.address });
-    if (!preview.success) throw new Error(revertName(preview.value));
-    sent = await fn.tx(...args, { waitFor: 'best-block', timeoutMs: 300_000 });
-  } catch (e) {
-    throw asHostError(e, 'sign');
-  }
-  if (!sent.ok) {
-    const code = hostErrorCode(sent.error, 'sign');
-    throw new Error(code ?? revertName(sent.error), { cause: sent.error });
-  }
+  const preview = await fn.query(...args, { origin: h.me.address });
+  if (!preview.success) throw new Error(revertName(preview.value), { cause: preview.value });
+  const sent = await fn.tx(...args, { waitFor: 'best-block', timeoutMs: 300_000 });
+  if (!sent.ok) throw sent.error instanceof Error ? sent.error : new Error(revertName(sent.error), { cause: sent.error });
   if (!sent.value.ok) throw new Error(`${functionName} falló en la cadena`);
   return sent.value.txHash;
+}
+
+/// Signs a movement, one signature at a time, with one automatic recovery (permissions.js withRecovery):
+/// old signature format if the Host refuses the PGAS one, the gas permission again if gas ran out, or a reconnect.
+export function hostSend(h, functionName, args) {
+  return withRecovery(() => sendOnce(h, functionName, args), {
+    toPipeline0: async () => {
+      if (h.txExtVersion === 0) return false;
+      h.txExtVersion = 0;
+      await bindContract(h);
+      return true;
+    },
+    askGas: () => askGas(h),
+    relink: async () => {
+      await linkAccount(h);
+      return true;
+    },
+  });
 }
 
 // ---------- Bulletin (profile photos) ----------

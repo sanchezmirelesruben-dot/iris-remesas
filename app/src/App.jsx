@@ -74,7 +74,11 @@ const ERROR_ES = {
   HostConnectRejected: 'No aceptaste conectar tu cuenta. Iris la necesita para enviar o recibir; no ve tus llaves ni tu saldo. Toca de nuevo para reintentar.',
   HostSignedOut: 'Tu Polkadot App no tiene una sesión iniciada. Inicia sesión en la app y vuelve a entrar.',
   HostNoAccount: 'No encontramos tu cuenta en la Polkadot App. Crea o abre tu cuenta y vuelve a intentarlo.',
-  GasRejected: 'No aceptaste el permiso de gas. Sin él la red no puede procesar tus movimientos. Toca de nuevo para reintentar.',
+  GasRejected: 'No aceptaste el permiso de gas. Sin él la red no puede procesar tus movimientos. Vuelve a intentarlo y acéptalo.',
+  GasRejectedOnConnect: 'Tu cuenta quedó conectada, pero rechazaste el permiso de gas. Cuando hagas un movimiento te lo volveremos a pedir.',
+  NoGas: 'Tu cuenta no tiene gas (PGAS) suficiente. Vuelve a intentarlo y acepta el permiso de gas.',
+  TxPipeline: 'La Polkadot App no aceptó la firma. No se movió nada de dinero; intenta de nuevo.',
+  HostSession: 'La sesión de firma se desfasó. Vuelve a entrar y repite el movimiento; no se movió nada de dinero.',
   SignRejected: 'Cancelaste la firma. No se movió nada de dinero; puedes intentarlo de nuevo.',
   SignFailed: 'La Polkadot App no pudo firmar. No se movió nada de dinero; intenta de nuevo.',
   HostTimeout: 'La Polkadot App tardó demasiado en responder. Revisa si quedó un aviso abierto y vuelve a intentarlo.',
@@ -395,6 +399,8 @@ export default function App() {
         const m = await import('./host.js');
         const h = await m.connectHost(cfg.remesa, role);
         setHost((prev) => ({ conns: { ...prev.conns, [role]: { h, hostSend: m.hostSend } } }));
+        // Connected either way; a "no" to gas only gets a warning (it is asked again when a movement needs it).
+        if (h.gas === 'Rejected') setToast(ERROR_ES.GasRejectedOnConnect);
       }
       go(HOST_PAGE[role]);
     });
@@ -810,7 +816,7 @@ function HostHome({ state, busy, ready, onPick, onDemo, onExit, onOps }) {
 function Permisos() {
   const items = [
     ['user', 'Conectar tu cuenta', 'Para saber a quién enviar y a quién pagar. Iris nunca ve tus llaves.'],
-    ['bolt', 'Permiso de gas', 'Para que la red procese tus movimientos. Se pide una sola vez.'],
+    ['bolt', 'Permiso de gas', 'Para que la red procese tus movimientos sin que pagues nada. Si dices que no, te lo volvemos a pedir al mover dinero.'],
     ['shield', 'Firmar cada movimiento', 'Tú apruebas cada envío en tu teléfono. Si cancelas, no se mueve nada.'],
     ['eye', 'Guardar tu foto (opcional)', 'Solo si eliges una foto de perfil: se guarda en Bulletin.'],
   ];
@@ -1251,19 +1257,6 @@ function TxLink({ ctx, hash, label = 'Ver en explorador' }) {
 }
 
 // ---------- Enviar (sender) ----------
-
-function useBanxico() {
-  const [rate, setRate] = useState(null);
-  useEffect(() => {
-    const token = import.meta.env.VITE_BANXICO_TOKEN;
-    if (!token) return; // shortcut: Banxico SIE needs a token; without it we show only the on-chain reference
-    fetch(`https://www.banxico.org.mx/SieAPIRest/service/v1/series/SF43718/datos/oportuno?token=${token}`)
-      .then((r) => r.json())
-      .then((j) => setRate(j.bmx.series[0].datos[0]))
-      .catch(() => {});
-  }, []);
-  return rate;
-}
 
 // ---------- shared UI bits for a banking-app feel ----------
 
