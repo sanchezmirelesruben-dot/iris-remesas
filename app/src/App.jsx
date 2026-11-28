@@ -6,6 +6,7 @@ import { generatePrivateKey } from 'viem/accounts';
 import * as ch from './chain.js';
 import * as photo from './photo.js';
 import { RECONNECT_CODES } from './permissions.js';
+import { THEMES, applyTheme, saveTheme, savedTheme } from './theme.js';
 
 // ---------- config: local chain (npm run demo) or Polkadot testnet ----------
 
@@ -655,6 +656,39 @@ function Empty({ icon = 'inbox', title, hint, children }) {
   );
 }
 
+/// Appearance picker (Automático / Claro / Oscuro), remembered on this device.
+function ThemePicker() {
+  const [mode, setMode] = useState(savedTheme);
+  useEffect(() => {
+    applyTheme(mode);
+    if (mode !== 'auto') return;
+    // Automatic: follow the phone/computer when it switches (e.g. at night), also for the browser bar color.
+    const mq = matchMedia('(prefers-color-scheme: light)');
+    const on = () => applyTheme('auto');
+    mq.addEventListener?.('change', on);
+    return () => mq.removeEventListener?.('change', on);
+  }, [mode]);
+  return (
+    <div className="theme-pick" role="radiogroup" aria-label="Apariencia">
+      {THEMES.map(([k, label]) => (
+        <button
+          key={k}
+          type="button"
+          role="radio"
+          aria-checked={mode === k}
+          className={mode === k ? 'on' : ''}
+          onClick={() => {
+            saveTheme(k);
+            setMode(k);
+          }}
+        >
+          {label}
+        </button>
+      ))}
+    </div>
+  );
+}
+
 /// Hide/show balances, remembered on this device (a common banking-app privacy control).
 function useHideBalance() {
   const [hidden, setHidden] = useState(() => !!LS.get('iris.hideBalance'));
@@ -748,6 +782,7 @@ function HostHome({ state, busy, ready, onPick, onDemo, onExit, onOps }) {
             Salir de la app
           </button>
         )}
+        <ThemePicker />
         <small className="muted center">build {__BUILD__}</small>
       </div>
     </main>
@@ -2917,6 +2952,7 @@ function Perfil({ ctx, roles }) {
       <div className="stack">
         {picker}
         <Registro key={role} ctx={ctx} role={role} profile={p} hasClabe={hasBank} onDone={() => setEditing(false)} onCancel={p.username ? () => setEditing(false) : undefined} />
+        <Apariencia />
       </div>
     );
 
@@ -2967,6 +3003,17 @@ function Perfil({ ctx, roles }) {
         </div>
         <button onClick={() => setEditing(true)}>Editar perfil</button>
       </div>
+      <Apariencia />
+    </div>
+  );
+}
+
+function Apariencia() {
+  return (
+    <div className="screen">
+      <strong>Apariencia</strong>
+      <ThemePicker />
+      <small className="muted">Automático usa el mismo tema que tu teléfono o computadora.</small>
     </div>
   );
 }

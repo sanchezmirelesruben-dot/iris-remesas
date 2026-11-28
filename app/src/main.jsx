@@ -1,6 +1,9 @@
 import { createRoot } from 'react-dom/client';
 import App from './App.jsx';
 import './styles.css';
+import { applyTheme, savedTheme } from './theme.js';
+
+applyTheme(savedTheme()); // browser bar color for the saved or system theme
 
 const root = document.getElementById('root');
 // Inside the Polkadot App there is no console: show the crash instead of a black screen.
