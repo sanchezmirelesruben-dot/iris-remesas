@@ -213,7 +213,7 @@ button.link { background: none; border: none; color: var(--muted); text-decorati
   mask-image: linear-gradient(90deg, transparent, #000 12%, #000 88%, transparent); }
 
 /* Full-screen loading screen during a movement */
-.loading-screen { position: fixed; inset: 0; z-index: 50; display: flex; align-items: center; justify-content: center; padding: 24px; background: var(--loading-bg); backdrop-filter: blur(6px); animation: fade 0.2s ease-out; }
+.loading-screen { position: fixed; inset: 0; z-index: 50; display: flex; align-items: center; justify-content: center; padding: 24px; background: var(--loading-bg); animation: fade 0.2s ease-out; }
 .ls-inner { display: flex; flex-direction: column; align-items: center; gap: 12px; text-align: center; max-width: 340px; animation: pop 0.25s ease-out; }
 .ls-inner .pac-canvas { margin-bottom: 14px; }
 .ls-inner h2 { margin: 0; font-size: 1.35rem; font-weight: 800; letter-spacing: -0.02em; }

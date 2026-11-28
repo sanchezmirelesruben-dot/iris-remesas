@@ -112,6 +112,7 @@ const maskClabe = (clabe) => `CLABE •••• ${clabe.slice(-4)}${ch.bankOf(c
 const short = (a) => (a ? `${a.slice(0, 6)}…${a.slice(-4)}` : '');
 const mmss = (s) => (s <= 0 ? '00:00' : `${String(Math.floor(s / 60)).padStart(2, '0')}:${String(Math.floor(s % 60)).padStart(2, '0')}`);
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const MIN_BUSY_MS = 1400; // shortest time the movement loading screen is on screen (about one lap of the chomper)
 const parseAmount = (s) => {
   try {
     const v = ch.parseUnits(s || '0', 18);
@@ -336,7 +337,10 @@ export default function App() {
     if (busy) return;
     setBusy(label);
     setToast(null);
+    const shownAt = Date.now();
     try {
+      // Let the loading screen paint and the chomper start before the signing work takes the main thread.
+      await new Promise((r) => requestAnimationFrame(() => setTimeout(r, 50)));
       return await fn();
     } catch (e) {
       const name = ch.errorText(e);
@@ -345,6 +349,10 @@ export default function App() {
       // where tapping an option connects again and asks only for what is missing.
       if (host && RECONNECT_CODES.has(name)) setHost({ conns: {} });
     } finally {
+      // The loading screen stays at least MIN_BUSY_MS: on a fast chain a movement takes a few milliseconds and the
+      // screen would only flash, with the chomper frozen. Slow movements are not delayed.
+      const left = MIN_BUSY_MS - (Date.now() - shownAt);
+      if (left > 0) await sleep(left);
       setBusy(null);
       refresh();
     }
@@ -3377,8 +3385,8 @@ function Preparar({ ctx, setCfg }) {
           </table>
           {state && (
             <p className="muted">
-              Referencia en el contrato: {ch.fmtRate(state.referenceRate)} MXN/USD (la actualiza el reporter con <code>setReferenceRate</code> desde
-              Remix).
+              Referencia en el contrato: {ch.fmtRate(state.referenceRate)} MXN/USD. La mantiene al día el bot de precio con el FIX de Banxico (
+              <code>pnpm precio</code>), que también ajusta al cajero MX.
             </p>
           )}
         </>

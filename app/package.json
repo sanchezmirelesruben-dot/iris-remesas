@@ -3,7 +3,11 @@
   "private": true,
   "type": "module",
   "devEngines": {
-    "packageManager": { "name": "pnpm", "version": "12.6.0", "onFail": "download" }
+    "packageManager": {
+      "name": "pnpm",
+      "version": "12.6.0",
+      "onFail": "download"
+    }
   },
   "scripts": {
     "dev": "vite",
@@ -11,7 +15,8 @@
     "compile": "node scripts/compile.mjs",
     "test": "node scripts/compile.mjs && node --test test/*.test.mjs",
     "demo": "node scripts/local.mjs",
-    "cajeros": "node scripts/cashiers.mjs"
+    "cajeros": "node scripts/cashiers.mjs",
+    "precio": "node --env-file-if-exists=.env.precio scripts/precio.mjs"
   },
   "dependencies": {
     "@parity/product-sdk": "0.39.0",
