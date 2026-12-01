@@ -762,7 +762,7 @@ function HostHome({ state, busy, ready, onPick, onDemo, onExit, onOps }) {
           <p>Envía dólares, llegan pesos. En segundos y sin comisión.</p>
           {rate > 0n && (
             <div className="rate-pill">
-              Hoy: <strong>1 USD = {ch.fmtRate(rate).slice(0, -2)} MXN</strong>
+              Hoy: <strong>1 USD = {ch.fmtFx(rate)} MXN</strong>
             </div>
           )}
         </div>
@@ -959,7 +959,7 @@ function Inicio({ ctx, roles, link, start, onExit }) {
               <span className="hero-fx">
                 <Flag country="US" size={22} /> 1 USD =
               </span>{' '}
-              <Money text={rate ? `$${ch.fmtRate(rate).slice(0, -2)}` : '—'} /> <span>MXN</span>
+              <Money text={rate ? `$${ch.fmtFx(rate)}` : '—'} /> <span>MXN</span>
             </div>
             <small className="hero-sub">Enviado este mes: {ch.fmtUSD(sentMonth)} · Comisión $0.00</small>
             <a className="hero-btn" href={`#${link('enviar')}`}>
@@ -1359,7 +1359,9 @@ function Enviar({ ctx, link, step: routeStep, goStep }) {
   const [dismissed, setDismissed] = useState(0n);
   const [scanning, setScanning] = useState(false);
   const [confirming, setConfirming] = useState(false);
-  const amountWei = parseAmount(amount);
+  const typed = parseAmount(amount);
+  const tooSmall = !!typed && typed < ch.parseUnits(String(ch.MIN_SEND_USD), 18);
+  const amountWei = tooSmall ? null : typed;
 
   // Quote depends only on the amount; the recipient check only on the key.
   useEffect(() => {
@@ -1419,6 +1421,9 @@ function Enviar({ ctx, link, step: routeStep, goStep }) {
   const amountOk = !!amountWei && !!q && !noCashier;
   const maxNow = state.us.active && state.mx.active ? (state.us.maxAmount < state.mx.maxAmount ? state.us.maxAmount : state.mx.maxAmount) : 0n;
   const effRate = q?.amountMXN && amountWei ? (q.amountMXN * ch.RATE_SCALE) / amountWei : 0n;
+  // What the cashier earns, shown next to the Banxico reference: the fee is $0, the margin is visible.
+  const ref = state.referenceRate ?? 0n;
+  const margin = ch.marginBps(effRate, ref);
 
   // Never show a step whose inputs are missing (e.g. opened #enviar/revisar directly).
   let step = routeStep ?? localStep;
@@ -1468,8 +1473,8 @@ function Enviar({ ctx, link, step: routeStep, goStep }) {
                     className="fx-input"
                     inputMode="decimal"
                     autoFocus
-                    value={amount}
-                    onChange={(e) => setAmount(e.target.value.replace(/[^\d.]/g, ''))}
+                    value={ch.showAmount(amount)}
+                    onChange={(e) => setAmount(ch.cleanAmount(e.target.value))}
                     aria-label="Monto en dólares"
                   />
                   <span className="fx-cur">
@@ -1479,8 +1484,13 @@ function Enviar({ ctx, link, step: routeStep, goStep }) {
               </label>
               <div className="fx-sep">
                 <span className="fx-rate">
-                  {effRate ? `1 USD = ${ch.fmtRate(effRate).slice(0, -2)} MXN` : '—'} · <span className="ok">Comisión $0</span>
+                  {effRate ? `1 USD = ${ch.fmtFx(effRate)} MXN` : '—'} · <span className="ok">Comisión $0</span>
                 </span>
+                {effRate > 0n && ref > 0n && (
+                  <span className="fx-ref">
+                    Banxico hoy: {ch.fmtFx(ref)} · el cajero gana {ch.fmtPct(margin)}
+                  </span>
+                )}
               </div>
               <div className="fx-row">
                 <span className="fx-label">Recibe</span>
@@ -1499,7 +1509,8 @@ function Enviar({ ctx, link, step: routeStep, goStep }) {
                 </button>
               ))}
             </div>
-            {amount && !amountWei && <small className="bad">Escribe un monto válido, por ejemplo 100.</small>}
+            {tooSmall && <small className="bad">El mínimo por envío es {ch.fmtUSD(ch.parseUnits(String(ch.MIN_SEND_USD), 18))}.</small>}
+            {amount && !typed && <small className="bad">Escribe un monto válido, por ejemplo 100.</small>}
             {noCashier && amountWei && (
               <small className="bad">
                 Ningún cajero puede atender {ch.fmtUSD(amountWei)} ahora.
@@ -1607,12 +1618,24 @@ function Enviar({ ctx, link, step: routeStep, goStep }) {
             <div className="card review">
               <div className="row">
                 <span>Tú envías</span>
-                <strong>{ch.fmtUSD(amountWei)} USD</strong>
+                <strong>{ch.fmtUSD(amountWei)}</strong>
               </div>
               <div className="row">
-                <span>Tipo de cambio</span>
-                <span>1 USD = {ch.fmtRate(effRate)} MXN</span>
+                <span>Tipo del cajero</span>
+                <span>1 USD = {ch.fmtFx(effRate)} MXN</span>
               </div>
+              {ref > 0n && (
+                <>
+                  <div className="row">
+                    <span>Referencia Banxico</span>
+                    <span>1 USD = {ch.fmtFx(ref)} MXN</span>
+                  </div>
+                  <div className="row">
+                    <span>Margen del cajero</span>
+                    <span>{ch.fmtPct(margin)} (ya incluido)</span>
+                  </div>
+                </>
+              )}
               <div className="row">
                 <span>Comisión</span>
                 <span className="ok">$0.00</span>
@@ -1826,7 +1849,7 @@ function EnvioEnCurso({ ctx, t, link, toProfile, onNew }) {
       <div className="card review">
         <div className="row">
           <span>Enviaste</span>
-          <span>{ch.fmtUSD(t.amountUSD)} USD</span>
+          <span>{ch.fmtUSD(t.amountUSD)}</span>
         </div>
         <div className="row">
           <span>Recibe</span>
@@ -1908,7 +1931,7 @@ function CajeroUS({ ctx }) {
             <div className="amount">{ch.fmtUSD(t.amountUSD)}</div>
             <div className="row muted">
               <span>Sueltas al confirmar</span>
-              <span>{ch.fmtUSD(t.usdtAmount)} digitales</span>
+              <span>{ch.fmtUSD(t.usdtAmount).replace(' USD', '')} en dólar digital</span>
             </div>
             <p className="ok">✔ Te llegó el Zelle</p>
             <button
@@ -1997,7 +2020,7 @@ function SpeiCard({ ctx, t }) {
       <div className="amount">{ch.fmtMXN(t.amountMXN)}</div>
       <div className="row muted">
         <span>Recibirás al confirmar</span>
-        <span>{ch.fmtUSD(t.usdtAmount)} digitales</span>
+        <span>{ch.fmtUSD(t.usdtAmount).replace(' USD', '')} en dólar digital</span>
       </div>
       {left > 0 ? (
         <>
@@ -2209,7 +2232,7 @@ function Movimientos({ ctx, roles, ticketId, path }) {
           </div>
           <div className="stat">
             <small>Recibido</small>
-            <strong>{ch.fmtMXN(gotMXN).replace(' MXN', '')}</strong>
+            <strong>{ch.fmtMXN(gotMXN)}</strong>
           </div>
           <div className="stat">
             <small>En curso</small>
@@ -2320,7 +2343,7 @@ function Ticket({ ctx, id, me }) {
         <div className="row"><span>Recibe</span><strong>{name(t.recipient)}</strong></div>
         <div className="row"><span>Monto enviado</span><span>{ch.fmtUSD(t.amountUSD)}</span></div>
         <div className="row"><span>Dólar digital</span><span>{ch.fmtUSD(t.usdtAmount)}</span></div>
-        <div className="row"><span>Tipo de cambio</span><span>{rate ? ch.fmtRate(rate) : '—'}</span></div>
+        <div className="row"><span>Tipo de cambio</span><span>{rate ? `1 USD = ${ch.fmtFx(rate)} MXN` : '—'}</span></div>
         <div className="row"><span>Comisión</span><span className="ok">$0.00</span></div>
         <div className="row"><span>Cajera US</span><span>{name(t.cashierUS)}</span></div>
         <div className="row"><span>Cajero MX</span><span>{name(t.cashierMX)}</span></div>
@@ -2569,8 +2592,8 @@ async function downloadReceipt(t, name, proofUrl) {
   const rows = [
     ['Envía', name(t.sender)],
     ['Recibe', name(t.recipient)],
-    ['Monto enviado', `${ch.fmtUSD(t.amountUSD)} USD`],
-    ['Tipo de cambio', rate ? `1 USD = ${ch.fmtRate(rate)} MXN` : '—'],
+    ['Monto enviado', ch.fmtUSD(t.amountUSD)],
+    ['Tipo de cambio', rate ? `1 USD = ${ch.fmtFx(rate)} MXN` : '—'],
     ['Comisión', '$0.00'],
     ['Folio SPEI', t.folio || '—'],
     ['Fecha', t.createdAt ? new Date(Number(t.createdAt) * 1000).toLocaleString('es-MX') : '—'],

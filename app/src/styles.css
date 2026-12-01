@@ -404,6 +404,7 @@ a.brand:hover .brand-mark { opacity: 0.85; }
 .fx-cur { display: inline-flex; align-items: center; gap: 6px; padding: 6px 10px; border-radius: 99px; background: var(--panel); border: 1px solid var(--line); font-weight: 700; font-size: 0.85rem; flex-shrink: 0; }
 .fx-sep { border-top: 1px dashed var(--line); border-bottom: 1px dashed var(--line); padding: 8px 18px; background: var(--panel); }
 .fx-rate { font-size: 0.8rem; color: var(--muted); font-weight: 600; }
+.fx-ref { display: block; margin-top: 2px; font-size: 0.74rem; color: var(--muted); }
 .amount-chips { display: grid; grid-template-columns: repeat(4, 1fr); gap: 8px; }
 .amount-chips button { min-height: 42px; padding: 6px; border-radius: 12px; font-weight: 700; }
 .amount-chips button.on { background: var(--ink); color: var(--bg); border-color: var(--ink); }

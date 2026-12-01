@@ -353,9 +353,40 @@ export function makeFolio(date = new Date()) {
   return `SIM${ymd}${rand}`;
 }
 
-export const fmtUSD = (v) => Number(formatUnits(v, 18)).toLocaleString('en-US', { style: 'currency', currency: 'USD' });
+// Both currencies use "$", so every amount carries its code: "$100.00 USD", "$1,945.68 MXN".
+export const fmtUSD = (v) => Number(formatUnits(v, 18)).toLocaleString('en-US', { style: 'currency', currency: 'USD' }) + ' USD';
 export const fmtMXN = (v) => Number(formatUnits(v, 18)).toLocaleString('es-MX', { style: 'currency', currency: 'MXN' }) + ' MXN';
+/// Exact rate with 4 decimals, for cashiers and the setup screen.
 export const fmtRate = (v) => (Number(v) / Number(RATE_SCALE)).toFixed(4);
+/// Rate as users see it, rounded to 2 decimals like a bank: 19456800n -> "19.46".
+export const fmtFx = (v) => (Number(v) / Number(RATE_SCALE)).toFixed(2);
+
+/// How far below the Banxico reference a rate is, in basis points (100 = 1%); 0 if it is at or above it.
+export const marginBps = (rate, ref) => (ref > 0n && rate > 0n && rate < ref ? Number(((ref - rate) * 10_000n) / ref) : 0);
+/// 104 -> "1.04%".
+export const fmtPct = (bps) => `${(bps / 100).toFixed(2)}%`;
+
+// ---------- the amount the sender types ----------
+export const MIN_SEND_USD = 1;
+const MAX_INT_DIGITS = 7; // up to $9,999,999: far above any cashier's max, so the "max per transfer" message still shows
+
+/// Keeps what the user typed as a plain amount: digits, one dot, at most 2 decimals, no leading zeros, no commas.
+/// "1,000.509" -> "1000.50", "00012" -> "12", ".5" -> "0.5", "1.2.3" -> "1.23".
+export function cleanAmount(text) {
+  const s = String(text ?? '').replace(/[^\d.]/g, '');
+  const dot = s.indexOf('.');
+  let int = (dot < 0 ? s : s.slice(0, dot)).replace(/^0+(?=\d)/, '').slice(0, MAX_INT_DIGITS);
+  if (dot < 0) return int;
+  if (int === '') int = '0';
+  return `${int}.${s.slice(dot + 1).replace(/\./g, '').slice(0, 2)}`;
+}
+
+/// The clean amount with thousands separators, for the input box: "12500.5" -> "12,500.5" (keeps a trailing dot).
+export function showAmount(clean) {
+  const [int, dec] = String(clean ?? '').split('.');
+  const grouped = int.replace(/\B(?=(\d{3})+(?!\d))/g, ',');
+  return dec === undefined ? grouped : `${grouped}.${dec}`;
+}
 export { parseUnits, formatUnits };
 
 /// Cashier changes the max amount per transfer. The contract only matches cashiers whose collateral covers
