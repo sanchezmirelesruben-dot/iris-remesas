@@ -16,8 +16,9 @@ const asHostError = (e, stage) => {
   return code ? new Error(code, { cause: e }) : e;
 };
 
-// Each role gets its own Product account, so one phone can play both without mixing addresses.
-export const HOST_INDEX = { abuelita: 0, nieta: 1 };
+// One Product account per person: the same account sends and receives, so a person has one @username, one profile
+// and one history. (Until 2026-12-01 receiving used a second account, index 1; what it holds stays on chain.)
+export const PRODUCT_INDEX = 0;
 
 // Signature format ("transaction-extension pipeline"). Since Asset Hub runtime 2005005 (5 Nov 2026) there are two:
 // 0, what SignerAccount.getSigner() uses, charges the fee in PAS, which Product accounts do not have; 1 carries AsPgas
@@ -80,7 +81,7 @@ async function bindContract(h) {
   h.contract = createContract(h.runtime, h.remesa, Remesa.abi, { defaultOrigin: h.me.address, defaultSigner: signer });
 }
 
-/// Prompt 1: link the role's Product account (also used to reconnect after a dropped or stale session).
+/// Prompt 1: link the person's Product account (also used to reconnect after a dropped or stale session).
 async function linkAccount(h) {
   const manager = new SignerManager({ dappName: h.productId, ss58Prefix: 42, hostTimeout: 30_000, maxRetries: 1, persistence: null });
   const connected = await manager.connect();
@@ -103,12 +104,12 @@ async function askGas(h) {
   return h.gas;
 }
 
-/// Connects the role's Product account and asks for gas. Like the workshop, the account stays connected whatever the
+/// Connects the person's Product account and asks for gas. Like the workshop, the account stays connected whatever the
 /// gas answer is: h.gas tells the screen whether to warn, and a movement that fails for lack of gas asks again.
-export async function connectHost(remesa, role) {
+export async function connectHost(remesa) {
   const productId = await productIdNow();
   if (!productId) throw new Error(`No reconozco el dominio ${location.hostname}`);
-  const h = { remesa, role, productId, index: HOST_INDEX[role], txExtVersion: PIPELINE_PGAS, gas: null };
+  const h = { remesa, productId, index: PRODUCT_INDEX, txExtVersion: PIPELINE_PGAS, gas: null };
   try {
     const client = await createChainClient({ chains: { assetHub: devnet_asset_hub } });
     h.runtime = createContractRuntimeFromClient(client.raw.assetHub, devnet_asset_hub, { at: 'best' });

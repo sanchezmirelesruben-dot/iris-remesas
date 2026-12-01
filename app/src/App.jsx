@@ -305,10 +305,13 @@ export default function App() {
     if (!cfg) return null;
     const base = ch.connect(cfg);
     if (!active) return base;
-    // The connected role is the phone's Product account; the other roles keep their demo keys.
+    // The phone's one Product account plays both user roles (sends as "abuelita", receives as "nieta"); the cashiers
+    // keep their demo keys.
     const { h, hostSend } = active;
     // The SDK gives a lowercase h160; viem reads checksummed addresses, and the screens compare them with ===.
-    return { ...base, addr: { ...base.addr, [hostRole]: getAddress(h.me.h160Address) }, host: { [hostRole]: (fn, args) => hostSend(h, fn, args) } };
+    const me = getAddress(h.me.h160Address);
+    const sign = (fn, args) => hostSend(h, fn, args);
+    return { ...base, addr: { ...base.addr, abuelita: me, nieta: me }, host: { abuelita: sign, nieta: sign } };
   }, [cfg, hostRole, active]);
   const refresh = useCallback(() => setTick((t) => t + 1), []);
 
@@ -396,9 +399,11 @@ export default function App() {
   const connectRole = (role) =>
     run('Conectando con la Polkadot App', async () => {
       if (!host.conns[role]) {
+        // One account for sending and receiving: connected once, both sections use it without asking again.
         const m = await import('./host.js');
-        const h = await m.connectHost(cfg.remesa, role);
-        setHost((prev) => ({ conns: { ...prev.conns, [role]: { h, hostSend: m.hostSend } } }));
+        const h = await m.connectHost(cfg.remesa);
+        const conn = { h, hostSend: m.hostSend };
+        setHost({ conns: { abuelita: conn, nieta: conn } });
         // Connected either way; a "no" to gas only gets a warning (it is asked again when a movement needs it).
         if (h.gas === 'Rejected') setToast(ERROR_ES.GasRejectedOnConnect);
       }
@@ -2839,7 +2844,8 @@ async function savePhoto(c, role, picked) {
 function Registro({ ctx, role, profile, needClabe, hasClabe, onDone, onCancel, onSkip }) {
   const { c, busy, run } = ctx;
   const editing = !!profile?.username;
-  const [step, setStep] = useState(0);
+  // Someone who already has an account and opens "Recibir" only needs to add the CLABE: start on that step.
+  const [step, setStep] = useState(editing && needClabe ? 2 : 0);
   const [username, setUsername] = useState(profile?.username ?? '');
   const [name, setName] = useState(profile?.name ?? '');
   const [description, setDescription] = useState(profile?.description ?? '');
