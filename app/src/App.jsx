@@ -3210,6 +3210,13 @@ function Recibido({ ctx }) {
               <span>Estado</span>
               <span className={`st ${latest.statusName}`}>{STATUS_ES[latest.statusName]}</span>
             </div>
+            {ch.autoReleaseAt(latest) && (
+              <small className="muted">
+                Si no respondes, el envío se da por recibido solo el{' '}
+                {new Date(Number(ch.autoReleaseAt(latest)) * 1000).toLocaleString('es-MX', { dateStyle: 'medium', timeStyle: 'short' })}. Si no te llegó,
+                avisa antes con "No me llegó".
+              </small>
+            )}
             {qr && <img className="qr" src={qr} alt="Código QR del recibo en el explorador de bloques" />}
             <TxLink ctx={ctx} hash={paidTx} label="Comprobante en la blockchain" />
           </div>
@@ -3352,6 +3359,20 @@ function Preparar({ ctx, setCfg }) {
               }}
             >
               ⏩ Adelantar el reloj 16 min (probar caducidad y reasignación)
+            </button>
+          )}
+          {cfg.mode === 'local' && (
+            <button
+              disabled={!!busy}
+              onClick={() =>
+                run('Liberando envíos sin confirmar', async () => {
+                  await c.pub.request({ method: 'evm_increaseTime', params: [24 * 60 * 60] });
+                  await c.pub.request({ method: 'evm_mine', params: [] });
+                  await ch.autoReleaseTick(c, (l) => setLog((x) => [...x, l]));
+                })
+              }
+            >
+              ⏩ Adelantar el reloj 24 h (probar la liberación automática)
             </button>
           )}
           <table className="accounts">

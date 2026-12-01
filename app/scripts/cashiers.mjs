@@ -3,7 +3,7 @@
 import fs from 'node:fs';
 import { parseEther } from 'viem';
 import { generatePrivateKey } from 'viem/accounts';
-import { connect, cashierTick, deployDemo, setupDemo, errorText, formatUnits, Remesa, ROLES, TESTNET } from '../src/chain.js';
+import { connect, autoReleaseTick, cashierTick, deployDemo, setupDemo, errorText, formatUnits, Remesa, ROLES, TESTNET } from '../src/chain.js';
 
 const KEYS = new URL('../.demo-keys.json', import.meta.url);
 const ADDRS = new URL('../public/testnet.json', import.meta.url);
@@ -32,7 +32,9 @@ if (reporter !== c.addr.abuelita) {
 await setupDemo(c);
 
 console.log(`Robot cajero activo (US ${c.addr.cajeroUS}, MX ${c.addr.cajeroMX}). Ctrl+C para terminar.`);
-for (;;) {
+const RELEASE_EVERY = 20; // ticks: about once a minute, since it reads the cashier's whole history
+for (let tick = 0; ; tick++) {
   await cashierTick(c).catch((e) => console.error('Sin conexión con la red:', errorText(e)));
+  if (tick % RELEASE_EVERY === 0) await autoReleaseTick(c).catch((e) => console.error('Sin conexión con la red:', errorText(e)));
   await new Promise((r) => setTimeout(r, 3000));
 }

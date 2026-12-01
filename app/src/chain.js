@@ -314,6 +314,34 @@ export async function cashierTick(c, log = console.log) {
   }
 }
 
+/// Seconds after "Paid" when anyone may release the transfer if the recipient never confirmed (Remesa.AUTO_RELEASE).
+export const AUTO_RELEASE_SECONDS = 24n * 60n * 60n;
+
+/// When a paid transfer releases on its own (unix seconds), or null if it is not waiting for that.
+export const autoReleaseAt = (t) => (t.statusName === 'Paid' && t.paidAt > 0n ? t.paidAt + AUTO_RELEASE_SECONDS : null);
+
+/// True when the 24 h passed and the contract will accept autoRelease (a Disputed transfer never qualifies).
+export const canAutoRelease = (t, now) => {
+  const at = autoReleaseAt(t);
+  return at !== null && BigInt(now) >= at;
+};
+
+/// Releases every transfer the MX cashier was paid for and the recipient left unconfirmed for 24 h, so the
+/// cashier's collateral does not stay frozen forever. autoRelease is open to anyone; the MX cashier signs it.
+export async function autoReleaseTick(c, log = console.log) {
+  const [ids, block] = await Promise.all([read(c, 'movementsOf', [c.addr.cajeroMX]), c.pub.getBlock()]);
+  for (const id of new Set(ids)) {
+    const t = await getTransfer(c, id);
+    if (!canAutoRelease(t, block.timestamp)) continue;
+    try {
+      log(`#${id}: 24 h sin confirmar, liberando…`);
+      await send(c, 'cajeroMX', 'remesa', 'autoRelease', [id]);
+    } catch (e) {
+      log(`#${id}: ${errorText(e)}`);
+    }
+  }
+}
+
 /// "remesa:<alias or CLABE>" is what the recipient's QR holds; anything else is not ours.
 export const QR_PREFIX = 'remesa:';
 export const parseRemesaQr = (text) => (text?.startsWith(QR_PREFIX) ? text.slice(QR_PREFIX.length).trim() || null : null);
