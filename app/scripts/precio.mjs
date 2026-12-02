@@ -44,8 +44,8 @@ function config() {
     throw new Error(
       'Falta app/.demo-keys.json. En la app: ⚙ → Preparar la demo → "Exportar cuentas de demo", copia el texto y guárdalo en ese archivo.',
     );
-  const { usd, remesa } = readJson('../public/testnet.json') ?? {};
-  return { ...TESTNET, usd, remesa, keys };
+  const { usd, remesa, inversa } = readJson('../public/testnet.json') ?? {};
+  return { ...TESTNET, usd, remesa, inversa, keys };
 }
 
 let c;

@@ -3,12 +3,17 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { createServer } from 'vite';
 import { startLocalChain } from './ganache.mjs';
-import { connect, setupDemo } from '../src/chain.js';
+import { connect, setupDemo, inverseCashierTick } from '../src/chain.js';
 
 const { cfg } = await startLocalChain();
 console.log(`Cadena local en ${cfg.rpc} (chainId ${cfg.chainId})`);
-console.log(`MockUSD ${cfg.usd}\nRemesa  ${cfg.remesa}`);
+console.log(`MockUSD ${cfg.usd}\nRemesa  ${cfg.remesa}\nRemesaInversa ${cfg.inversa}`);
 await setupDemo(connect(cfg));
+
+// MX -> US has no cashier screens: a small robot confirms the SPEI and pays the Zelle (both simulated), like the
+// testnet robot does. US -> MX stays manual, in ⚙ → Cajera US / Cajero MX.
+const robot = connect(cfg);
+setInterval(() => inverseCashierTick(robot, (l) => console.log(l)).catch(() => {}), 3000);
 
 // Ganache's deterministic keys are public knowledge; this file only ever points at the local chain.
 // git does not keep empty folders, so public/ may be missing on a fresh clone.

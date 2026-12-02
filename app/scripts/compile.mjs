@@ -5,7 +5,7 @@ import solc from 'solc';
 
 const root = path.resolve(import.meta.dirname, '..');
 const dir = path.resolve(root, '../contracts');
-const files = ['MockUSD.sol', 'Remesa.sol'];
+const files = ['MockUSD.sol', 'Remesa.sol', 'RemesaInversa.sol'];
 const sources = Object.fromEntries(files.map((f) => [f, { content: fs.readFileSync(path.join(dir, f), 'utf8') }]));
 
 const input = {

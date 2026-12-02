@@ -1,13 +1,15 @@
-# Iris: remesas comunitarias EE. UU. → México sobre Polkadot
+# Iris: remesas comunitarias EE. UU. ⇄ México sobre Polkadot
 
 Alguien en EE. UU. paga 100 USD por Zelle y su familiar en México recibe pesos por SPEI en segundos,
 sin comisión y sin una empresa que guarde el dinero: un contrato con reglas públicas bloquea, asigna y libera.
+También funciona al revés: pesos por SPEI en México, dólares por Zelle en EE. UU.
 
 > Reemplazamos al intermediario que decide por uno que solo obedece reglas públicas.
 
 **Pruébala en tu teléfono:** abre la Polkadot App y busca **`iris-remesas.dot`** (sección 4).
 
-- Contratos (Solidity 0.8.28): [contracts/](contracts/) (`MockUSD.sol`, `Remesa.sol`)
+- Contratos (Solidity 0.8.28): [contracts/](contracts/) (`MockUSD.sol`, `Remesa.sol` para EE. UU. → México y
+  `RemesaInversa.sol` para México → EE. UU.)
 - App (Vite + React + viem + Polkadot Product SDK 0.39.0): [app/](app/)
 - Diseño original: [docs/superpowers/specs/2026-10-31-remesa-demo-design.md](docs/superpowers/specs/2026-10-31-remesa-demo-design.md)
 
@@ -31,8 +33,9 @@ pnpm install
 pnpm demo
 ```
 
-Abre **http://localhost:5173**. `pnpm demo` levanta una blockchain local (Ganache), despliega los contratos,
-aprueba y registra a los dos cajeros, registra la cuenta de México y arranca la app. No necesitas
+Abre **http://localhost:5173**. `pnpm demo` levanta una blockchain local (Ganache), despliega los tres contratos,
+aprueba y registra a los dos cajeros en los dos sentidos, registra la cuenta de México y arranca la app (con un
+pequeño robot que atiende los envíos México → EE. UU.). No necesitas
 wallet, tokens ni llaves: las 4 cuentas de la demo ya vienen listas y puedes usarlas todas.
 Ctrl+C apaga todo; la próxima vez empieza de cero.
 
@@ -45,10 +48,10 @@ La referencia local arranca en 17.00 MXN/USD. Para usar el dólar de hoy, ver la
 | 1 | Menú de inicio | "Enviar dinero" | Pantalla de bienvenida estilo app bancaria, tipo de cambio del día |
 | 2 | Inicio → chip **EE. UU.** | Toca "Crea tu cuenta" y regístrate (usuario, nombre, foto) | Registro en pasos, guardado con una sola firma en el contrato |
 | 3 | Enviar | Monto (prueba más de $2,000 o menos de $1) → para **@maria** → Revisar | Flujo en 3 pasos, tope por cajero, montos con su moneda (USD / MXN) |
-| 4 | Revisa tu envío | Mira el desglose antes de confirmar | Tipo del cajero vs **referencia Banxico**, margen de los cajeros, comisión $0 y ahorro aproximado frente a un envío tradicional (5–7%) |
+| 4 | Revisa tu envío | Mira el desglose y **¿Cuánto llega a México?** | Tipo del cajero vs **referencia Banxico**, margen de los cajeros, comisión $0 y comparación en pesos con un envío tradicional (5–7%) |
 | 5 | Confirmar | Confirma el envío | Animación de carga solo durante movimientos |
 | 6 | Seguimiento | Abre ⚙ → **Cajera US** y **Cajero MX** para confirmar el Zelle y pagar el SPEI | Línea de tiempo en vivo y "Llegó en m:ss"; si un paso pasa de 90 s, un aviso explica que el dinero sigue seguro |
-| 7 | Movimientos → un envío | "Descargar comprobante" | Ticket con cada paso y su transacción en la cadena |
+| 7 | Movimientos → un envío | "Descargar comprobante" | Ticket con cada paso y su transacción; se descarga como imagen con QR al explorador |
 | 8 | Inicio → chip **México** | Revisa saldo, avisos (campana) y "Recibí" | Lado del receptor; fecha en que el envío se libera solo si no confirma |
 | 9 | ⚙ → Preparar | "Adelantar el reloj 24 h" | Liberación automática: un envío pagado y sin confirmar se libera a las 24 h |
 | 10 | ⚙ → Preparar | "Adelantar el reloj 16 min" | Caducidad de reservas y reasignación de cajero por tiempo |
@@ -58,6 +61,9 @@ La referencia local arranca en 17.00 MXN/USD. Para usar el dólar de hoy, ver la
 | 14 | Botón ← de la app o del teléfono | Movimientos → un ticket → regresar | Navegación hacia atrás con animación y la misma posición de la pantalla |
 | 15 | ⚙ → Demo en pantalla dividida | Envía y mira los 4 teléfonos a la vez | Remitente, cajera US, cajero MX y receptor al mismo tiempo |
 | 16 | ⚙ → Cajero MX | "Cambiar" el máximo por envío | El cajero ajusta su tope; el contrato pide garantía suficiente |
+| 17 | Inicio → **Reglas públicas, números en vivo** | Abre Transparencia | Total enviado y entregado, ahorro de la comunidad, reglas del contrato, garantía de los cajeros y tiempo típico, todo leído del contrato |
+| 18 | Inicio (chip **México**) → **Envía dinero a EE. UU.** | $2,000 MXN → `@usuario` de la cuenta de EE. UU. → Enviar | Sentido inverso: SPEI de entrada, Zelle de salida; el robot de la demo mueve el envío en segundos |
+| 19 | Misma pantalla, sección **Te enviaron desde México** | "Sí, me llegó" | Quien recibe en EE. UU. confirma y la garantía pasa al cajero de EE. UU. |
 
 ### Pruebas automáticas
 
@@ -66,10 +72,11 @@ cd app
 pnpm test
 ```
 
-49 pruebas: flujo completo, caducidad, reasignación, disputa, liberación a las 24 h, topes de margen, perfiles y
-usuarios únicos, privacidad de la CLABE (cifrada, nunca visible en la cadena ni en los eventos), fotos, permisos
-de la Polkadot App, administrador del contrato, bot de precio, formato de montos y lectura del tipo de cambio
-desde un teléfono sin llaves de cajero.
+64 pruebas: flujo completo en los dos sentidos, caducidad, reasignación, disputa, liberación a las 24 h, topes de
+margen, perfiles y usuarios únicos, privacidad de la CLABE (cifrada, nunca visible en la cadena ni en los
+eventos), CLABE y tarjeta reales (dígito verificador y banco), fotos, permisos de la Polkadot App, administrador
+del contrato, bot de precio, formato de montos, números de Transparencia, comparación con un envío tradicional
+y lectura del tipo de cambio desde un teléfono sin llaves de cajero.
 
 ---
 
@@ -78,7 +85,8 @@ desde un teléfono sin llaves de cajero.
 El tipo de cambio de referencia del contrato y el precio del cajero de México siguen el **FIX oficial de
 Banco de México** (serie SF43718), que se publica una vez por día hábil. El bot lo consulta cada hora y solo
 envía transacciones cuando el FIX cambió. Si el dólar sube, ajusta primero al cajero y luego la referencia
-(y al revés si baja), para que los envíos nunca se queden sin cajero. Rechaza valores fuera de 5–50 MXN o
+(y al revés si baja), para que los envíos nunca se queden sin cajero. Si existe `RemesaInversa`, también mueve
+el precio del cajero de México para el sentido México → EE. UU. (1% sobre la referencia en la demo). Rechaza valores fuera de 5–50 MXN o
 saltos de más de 10%.
 
 **Probarlo en la demo local, sin token** (con `pnpm demo` corriendo, en otra terminal):
@@ -112,7 +120,7 @@ Opciones: `--dry-run` (no envía), `--once` (una revisión), `--forzar` (acepta 
 | RPC | `https://eth-rpc-testnet.polkadot.io` |
 | Explorador | https://blockscout-testnet.polkadot.io |
 | Faucet | https://faucet.polkadot.io → Paseo → Asset Hub (1000) |
-| Despliegue del equipo | `MockUSD` [`0x09c1…AC0A`](https://blockscout-testnet.polkadot.io/address/0x09c152569ba87B49599658858a80775147DbAC0A), `Remesa` [`0x6136…3408`](https://blockscout-testnet.polkadot.io/address/0x613695C3A134CA04ED0114FDEe3781964c4b3408) (en [app/public/testnet.json](app/public/testnet.json)) |
+| Despliegue del equipo | `MockUSD` [`0x09c1…AC0A`](https://blockscout-testnet.polkadot.io/address/0x09c152569ba87B49599658858a80775147DbAC0A), `Remesa` [`0x6136…3408`](https://blockscout-testnet.polkadot.io/address/0x613695C3A134CA04ED0114FDEe3781964c4b3408), `RemesaInversa` [`0xaf31…6ac5`](https://blockscout-testnet.polkadot.io/address/0xaf31da288dbbccd536a7cb7177882fbd6e716ac5) (en [app/public/testnet.json](app/public/testnet.json)) |
 
 Cualquiera puede **leer** el despliegue del equipo (perfiles, envíos, tipo de cambio). Para **operarlo**
 (aprobar cajeros, mover el precio) hacen falta las llaves de la cuenta administradora, que no están en este
@@ -125,7 +133,8 @@ En la testnet nadie toca las pantallas de cajero: dos procesos hacen ese trabajo
 
 | Comando | Qué hace |
 |---|---|
-| `pnpm cajeros` | Robot de cajeros: confirma el Zelle, paga el SPEI (simulados) y, cada minuto, libera los envíos pagados que llevan 24 h sin confirmar, para que la garantía del cajero no se quede congelada |
+| `pnpm cajeros` | Robot de cajeros: confirma el Zelle, paga el SPEI (simulados) y, cada minuto, libera los envíos pagados que llevan 24 h sin confirmar, para que la garantía del cajero no se quede congelada. También atiende México → EE. UU. si existe `RemesaInversa` |
+| `pnpm cajeros --inversa` | Lo mismo, y si `public/testnet.json` todavía no tiene `RemesaInversa`, la despliega junto al `Remesa` actual (sin tocarlo) y registra a los cajeros |
 | `pnpm precio` | Bot de precio (sección 2) con el FIX real |
 
 Si el robot de cajeros está apagado, los envíos se quedan en "Envío creado" y la app avisa que los cajeros
@@ -143,7 +152,9 @@ están tardando; la reserva caduca sola a los 15 minutos sin cobrar nada.
 También se puede desplegar con **Remix + MetaMask** (compilador 0.8.28, optimizador apagado, entorno
 "Browser Extension → MetaMask"): `MockUSD` sin datos y `Remesa` con `token_` = dirección de MockUSD,
 `referenceRate_` = `17000000` y `reporter_` = la dirección de la abuelita (la pantalla Preparar la muestra).
-Luego pega las dos direcciones en Preparar → "Guardar direcciones" → "Preparar demo".
+Luego pega las dos direcciones en Preparar → "Guardar direcciones" → "Preparar demo". Para el sentido
+México → EE. UU., despliega `RemesaInversa` con `token_` = MockUSD y `remesa_` = Remesa, y agrega su dirección
+como `"inversa"` en `app/public/testnet.json`.
 
 ### Opción B: usar el despliegue del equipo
 
@@ -168,6 +179,13 @@ La app está publicada en **`iris-remesas.dot`** y usa el despliegue del equipo 
    `012180001234567899`).
 4. **Enviar dinero** → monto → `@usuario` de quien recibe → confirmar y firmar en el teléfono.
 5. Quien recibe entra a **Recibir dinero** y toca "Recibí".
+6. **Descargar comprobante** (en un movimiento): la Polkadot App pide permiso para abrir tu navegador, y ahí se
+   descarga la imagen. La página del comprobante está en GitHub Pages
+   ([recibo.html](https://sanchezmirelesruben-dot.github.io/iris-remesas/recibo.html)); los datos viajan después del
+   `#` del enlace y nunca llegan al servidor.
+7. **Avisos → Activar**: notificaciones del teléfono cuando tu dinero avanza o te llega un envío.
+8. **Agregar otra cuenta** (en el inicio o en "Ya tienes una cuenta"): cada cuenta tiene su `@usuario`,
+   historial y cuenta bancaria; se cambia entre ellas con "Usar".
 
 No necesitas PAS ni dinero real: el gas lo paga la Polkadot App con **PGAS** y el Zelle y el SPEI son
 simulados. Los cajeros los opera el robot del equipo (sección 3); si un envío no avanza, avísanos.
@@ -184,6 +202,10 @@ simulados. Los cajeros los opera el robot del equipo (sección 3); si un envío 
 | Tipo de cambio leído del contrato, sin llaves de cajero en el teléfono | ✅ |
 | Foto de perfil guardada en Bulletin (`BulletinAllowance`) | ✅ |
 | Polkadot App para iPhone (prueba de un profesor) | ✅ |
+| Descargar el comprobante abriendo el navegador (permiso `OpenUrl`) | ✅ |
+| Varias cuentas por persona (índices del Product) | ✅ |
+| Notificaciones del teléfono (permiso `Notifications`) | Por verificar |
+| Envíos México → EE. UU. (`RemesaInversa` desplegada el 2 dic 2026) | Por verificar en el teléfono |
 
 Detalles técnicos: Product SDK 0.39.0, firma con el *pipeline* de extensiones 1 (gas en PGAS) y regreso
 automático al 0 si el Host no lo acepta, simulación antes de cada firma, un reintento automático (permiso de
@@ -211,7 +233,8 @@ que caduque.
 
 | Real (en la cadena) | Simulado |
 |---|---|
-| Perfiles y usuarios únicos, reserva, garantías, asignación del mejor cajero, tope de margen, caducidad, reasignación, liberación a las 24 h, reputación, historial de movimientos, tickets | Zelle, SPEI y el saldo bancario en MXN (con la etiqueta "SIMULADO") |
+| Perfiles y usuarios únicos, reserva, garantías, asignación del mejor cajero, tope de margen, caducidad, reasignación, liberación a las 24 h, reputación, historial de movimientos, tickets, en los dos sentidos | Zelle, SPEI y los saldos bancarios en MXN y USD (con la etiqueta "SIMULADO") |
+| Los números de Transparencia (se calculan en el teléfono leyendo el contrato) | |
 | Dólar digital (`MockUSD`; en producción USDT/USDC/dotUSD) | En la demo local, la foto de perfil se guarda en el navegador (Bulletin solo existe dentro de la Polkadot App) |
 | Tipo de cambio de referencia (FIX de Banxico vía el bot de precio) | El costo de un envío tradicional (5–7%) es una cifra aproximada, solo para comparar |
 | Firma desde la Polkadot App con gas en PGAS | |
@@ -225,3 +248,4 @@ que caduque.
 - Las llaves viven en la Polkadot App; Iris nunca las ve ni las guarda.
 - Los contactos y la copia de tu CLABE viven solo en tu dispositivo. Al cerrar sesión puedes borrarlos.
 - La foto de perfil es pública: cualquiera que vea tu perfil puede verla.
+- El comprobante descargable viaja en el enlace después del `#`: el navegador no manda esa parte a GitHub Pages.

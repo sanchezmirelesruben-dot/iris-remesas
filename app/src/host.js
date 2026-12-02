@@ -6,6 +6,7 @@ import { createChainClient } from '@parity/product-sdk/chain';
 import { createContract, createContractRuntimeFromClient } from '@parity/product-sdk/contracts';
 import {
   getAccountsProvider,
+  getNotificationManager,
   getPreimageManager,
   getTruApi,
   isInsideContainer,
@@ -15,7 +16,7 @@ import {
 } from '@parity/product-sdk/host';
 import { SignerManager } from '@parity/product-sdk/wallet';
 import { devnet_asset_hub } from '@parity/product-sdk-descriptors/devnet-asset-hub';
-import { Remesa } from './chain.js';
+import { Remesa, RemesaInversa } from './chain.js';
 import { ALLOCATED, NOT_AVAILABLE, REJECTED, allocationCode, hostErrorCode, withRecovery } from './permissions.js';
 
 // Rethrows a Host failure as its short code (the screens explain it); anything else goes through unchanged.
@@ -83,9 +84,13 @@ async function signerFor(h) {
   return h.me.getSigner();
 }
 
+/// One handle per contract the person signs: Remesa, and RemesaInversa (MX -> US) when this build has it.
 async function bindContract(h) {
   const signer = await signerFor(h);
-  h.contract = createContract(h.runtime, h.remesa, Remesa.abi, { defaultOrigin: h.me.address, defaultSigner: signer });
+  const opts = { defaultOrigin: h.me.address, defaultSigner: signer };
+  h.contracts = { remesa: createContract(h.runtime, h.remesa, Remesa.abi, opts) };
+  if (h.inversa) h.contracts.inversa = createContract(h.runtime, h.inversa, RemesaInversa.abi, opts);
+  h.contract = h.contracts.remesa;
 }
 
 /// Prompt 1: link the person's Product account (also used to reconnect after a dropped or stale session).
@@ -113,10 +118,10 @@ async function askGas(h) {
 
 /// Connects the person's Product account and asks for gas. Like the workshop, the account stays connected whatever the
 /// gas answer is: h.gas tells the screen whether to warn, and a movement that fails for lack of gas asks again.
-export async function connectHost(remesa, index = PRODUCT_INDEX) {
+export async function connectHost(remesa, index = PRODUCT_INDEX, inversa = '') {
   const productId = await productIdNow();
   if (!productId) throw new Error(`No reconozco el dominio ${location.hostname}`);
-  const h = { remesa, productId, index, txExtVersion: PIPELINE_PGAS, gas: null };
+  const h = { remesa, inversa, productId, index, txExtVersion: PIPELINE_PGAS, gas: null };
   try {
     const client = await createChainClient({ chains: { assetHub: devnet_asset_hub } });
     h.runtime = createContractRuntimeFromClient(client.raw.assetHub, devnet_asset_hub, { at: 'best' });
@@ -147,6 +152,33 @@ export async function openExternal(url) {
   }
 }
 
+// ---------- phone notifications ----------
+// Product SDK 0.39 getNotificationManager().push({ text, scheduledAt? }) shows a notification of the phone; the
+// device permission "Notifications" is asked first (one prompt). The app sends them itself when it sees a change in
+// the person's transfers, so they arrive while the app is open or in the background. POR VERIFICAR: whether the
+// Polkadot App keeps the app running in the background, and for how long.
+
+/// Asks for the "Notifications" permission. true / false (the person said no) / null (this Host cannot).
+export async function askNotifications() {
+  try {
+    const r = await withTimeout(requestDevicePermission('Notifications'), ALLOWANCE_MS, null);
+    return r?.ok ? r.value === true : null;
+  } catch {
+    return null;
+  }
+}
+
+/// Shows a notification now, or at `at` (Unix ms). Returns its id, or null if it could not.
+export async function pushNotification(text, at) {
+  try {
+    const nm = await withTimeout(getNotificationManager(), PROVIDER_MS, null);
+    if (!nm) return null;
+    return await nm.push(at ? { text, scheduledAt: BigInt(Math.round(at)) } : { text });
+  } catch {
+    return null;
+  }
+}
+
 // ---------- more than one account ----------
 // The Host gives this app one Product account per derivation index (0, 1, 2…), all under the same person. Index 0 is
 // the usual one; "Crear otra cuenta" uses the next index that has no profile yet.
@@ -164,7 +196,7 @@ export async function connectIndex(h, index) {
   try {
     const account = await h.manager.getProductAccount(h.productId, index);
     if (!account.ok) throw account.error;
-    const next = { remesa: h.remesa, productId: h.productId, runtime: h.runtime, manager: h.manager, index, me: account.value, txExtVersion: PIPELINE_PGAS, gas: null };
+    const next = { remesa: h.remesa, inversa: h.inversa, productId: h.productId, runtime: h.runtime, manager: h.manager, index, me: account.value, txExtVersion: PIPELINE_PGAS, gas: null };
     await bindContract(next);
     await askGas(next);
     return next;
@@ -177,8 +209,9 @@ export async function connectIndex(h, index) {
 const revertName = (e) => e?.decoded?.errorName ?? e?.type ?? e?.message ?? String(e);
 
 /// One try: simulate first (free, gives the revert reason), then sign on the phone.
-async function sendOnce(h, functionName, args) {
-  const fn = h.contract[functionName];
+async function sendOnce(h, functionName, args, target = 'remesa') {
+  const fn = h.contracts[target]?.[functionName];
+  if (!fn) throw new Error(`${functionName}: contrato ${target} no disponible`);
   const preview = await fn.query(...args, { origin: h.me.address });
   if (!preview.success) throw new Error(revertName(preview.value), { cause: preview.value });
   const sent = await fn.tx(...args, { waitFor: 'best-block', timeoutMs: 300_000 });
@@ -189,8 +222,8 @@ async function sendOnce(h, functionName, args) {
 
 /// Signs a movement, one signature at a time, with one automatic recovery (permissions.js withRecovery):
 /// old signature format if the Host refuses the PGAS one, the gas permission again if gas ran out, or a reconnect.
-export function hostSend(h, functionName, args) {
-  return withRecovery(() => sendOnce(h, functionName, args), {
+export function hostSend(h, functionName, args, target = 'remesa') {
+  return withRecovery(() => sendOnce(h, functionName, args, target), {
     toPipeline0: async () => {
       if (h.txExtVersion === 0) return false;
       h.txExtVersion = 0;

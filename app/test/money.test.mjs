@@ -64,3 +64,9 @@ test('transfer timing: when the current step started and how elapsed time reads'
   assert.equal(fmtElapsed(3725), '1:02:05');
   assert.equal(fmtElapsed(-3), '0:00');
 });
+
+test('traditionalMXN: what 5–7% leaves of the amount at the reference', async () => {
+  const { traditionalMXN } = await import('../src/chain.js');
+  // 100 USD at 20.00 = 2,000 MXN; minus 5% = 1,900; minus 7% = 1,860.
+  assert.deepEqual(traditionalMXN(parseUnits('100', 18), 20_000_000n), [parseUnits('1900', 18), parseUnits('1860', 18)]);
+});

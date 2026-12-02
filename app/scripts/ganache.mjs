@@ -1,9 +1,9 @@
-// Local chain for the offline demo and the tests: Ganache + deploy MockUSD and Remesa.
+// Local chain for the offline demo and the tests: Ganache + deploy MockUSD, Remesa and RemesaInversa (MX -> US).
 import ganache from 'ganache';
 import { createPublicClient, createWalletClient, http } from 'viem';
 import { privateKeyToAccount } from 'viem/accounts';
 const ZERO_ADDRESS = '0x0000000000000000000000000000000000000000';
-import { MockUSD, Remesa, ROLES, DEMO } from '../src/chain.js';
+import { MockUSD, Remesa, RemesaInversa, ROLES, DEMO } from '../src/chain.js';
 
 export const LOCAL_CHAIN_ID = 1337;
 
@@ -27,6 +27,7 @@ export async function startLocalChain(port = 8545) {
   };
   const usd = await deploy(MockUSD, []);
   const remesa = await deploy(Remesa, [usd, DEMO.referenceRate, ZERO_ADDRESS]);
+  const inversa = await deploy(RemesaInversa, [usd, remesa]);
 
   const cfg = {
     mode: 'local',
@@ -34,6 +35,7 @@ export async function startLocalChain(port = 8545) {
     chainId: LOCAL_CHAIN_ID,
     usd,
     remesa,
+    inversa,
     keys: Object.fromEntries(ROLES.map((r, i) => [r, pks[i + 1]])),
   };
   return { server, cfg, pks, deployer, pub };

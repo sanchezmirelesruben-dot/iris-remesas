@@ -50,7 +50,7 @@ async function loadConfig() {
   }
   // Addresses ship in the build (public/testnet.json) because the phone has no Preparar tab; Preparar can override them.
   const t = LS.get('remesa.testnet') ?? (await fetchJson('./testnet.json')) ?? {};
-  return { mode: 'testnet', ...ch.TESTNET, usd: t.usd ?? '', remesa: t.remesa ?? '', keys: testnetKeys() };
+  return { mode: 'testnet', ...ch.TESTNET, usd: t.usd ?? '', remesa: t.remesa ?? '', inversa: t.inversa ?? '', keys: testnetKeys() };
 }
 
 const GENERIC_ERROR_ES = 'Algo falló con la conexión y no se completó. Revisa tus movimientos e inténtalo de nuevo.';
@@ -148,7 +148,7 @@ const OPS = [
   ['cajeroMX', 'Cajero MX (SPEI)'],
   ['preparar', 'Preparar la demo'],
 ];
-const PAGES = new Set([...TABS.map(([k]) => k), ...OPS.map(([k]) => k), 'contactos', 'avisos', 'ayuda']);
+const PAGES = new Set([...TABS.map(([k]) => k), ...OPS.map(([k]) => k), 'contactos', 'avisos', 'ayuda', 'transparencia', 'eeuu']);
 // Recipient picked on the home screen ("Envía de nuevo"); Enviar reads it once when it opens.
 let pendingRecipient = null;
 // Account chosen on the start menu ("Enviar dinero" -> EE. UU., "Recibir dinero" -> México).
@@ -351,7 +351,7 @@ export default function App() {
     const { h, hostSend } = active;
     // The SDK gives a lowercase h160; viem reads checksummed addresses, and the screens compare them with ===.
     const me = getAddress(h.me.h160Address);
-    const sign = (fn, args) => hostSend(h, fn, args);
+    const sign = (fn, args, target) => hostSend(h, fn, args, target);
     return { ...base, addr: { ...base.addr, abuelita: me, nieta: me }, host: { abuelita: sign, nieta: sign } };
   }, [cfg, hostRole, active]);
   const refresh = useCallback(() => setTick((t) => t + 1), []);
@@ -480,7 +480,7 @@ export default function App() {
       setInfo(null);
       if (!host.conns[role]) {
         const m = await import('./host.js');
-        keepConn(m, await m.connectHost(cfg.remesa, readAccounts().current));
+        keepConn(m, await m.connectHost(cfg.remesa, readAccounts().current, cfg.inversa));
       }
       go(target);
     });
@@ -503,7 +503,7 @@ export default function App() {
     run('Cambiando de cuenta', async () => {
       setInfo(null);
       const m = await import('./host.js');
-      const h = host.conns.abuelita?.h ?? (await m.connectHost(cfg.remesa, readAccounts().current));
+      const h = host.conns.abuelita?.h ?? (await m.connectHost(cfg.remesa, readAccounts().current, cfg.inversa));
       const next = index === h.index ? h : await m.connectIndex(h, index);
       const a = readAccounts();
       LS.set(ACCOUNTS_KEY, { current: index, list: [...new Set([...a.list, index])] });
@@ -517,7 +517,7 @@ export default function App() {
     run('Preparando tu cuenta nueva', async () => {
       setInfo(null);
       const m = await import('./host.js');
-      const h = host.conns.abuelita?.h ?? (await m.connectHost(cfg.remesa, readAccounts().current));
+      const h = host.conns.abuelita?.h ?? (await m.connectHost(cfg.remesa, readAccounts().current, cfg.inversa));
       const base = ch.connect(cfg);
       const a = readAccounts();
       const known = new Set(a.list);
@@ -680,6 +680,7 @@ export default function App() {
       )}
       {infoBar}
       {readError && ready && <NetworkError cfg={cfg} error={readError} />}
+      {hostPage && state && <PushWatcher ctx={ctx} me={c.addr.abuelita} />}
 
       {page === 'demo' && (
         <main className="split">
@@ -717,6 +718,16 @@ export default function App() {
           <AyudaPage ctx={ctx} />
         </main>
       )}
+      {page === 'eeuu' && (
+        <main key={screenKey} className={mainCls}>
+          <EnviarUSA ctx={ctx} link={link} />
+        </main>
+      )}
+      {page === 'transparencia' && (
+        <main key={screenKey} className={mainCls}>
+          <Transparencia ctx={ctx} />
+        </main>
+      )}
       {page === 'contactos' && (
         <main key={screenKey} className={mainCls}>
           <Contactos ctx={ctx} role={hostPage ? hostRole : 'abuelita'} link={link} />
@@ -745,6 +756,554 @@ export default function App() {
       <footer>
         Reemplazamos al intermediario que decide por uno que solo obedece reglas públicas. <small className="muted">build {__BUILD__}</small>
       </footer>
+    </div>
+  );
+}
+
+/// "Transparencia": the network's numbers, computed in this phone from the contract's public state (chain.js
+/// readTransparency). Nothing comes from a server of ours, so anyone can check it in the block explorer.
+function Transparencia({ ctx }) {
+  const { c, state } = ctx;
+  const [t, setT] = useState(null);
+  const [error, setError] = useState(null);
+  useEffect(() => {
+    let alive = true;
+    ch.readTransparency(c)
+      .then((x) => alive && (setT(x), setError(null)))
+      .catch((e) => alive && setError(ch.errorText(e)));
+    return () => {
+      alive = false;
+    };
+  }, [c, state?.nextId, state?.transfers.map((x) => x.status).join('')]);
+  const contractUrl = c.cfg.explorer ? `${c.cfg.explorer}/address/${c.cfg.remesa}` : null;
+  const pct = t && t.success + t.fail ? Math.round((t.success * 100) / (t.success + t.fail)) : null;
+
+  return (
+    <div className="stack transparency">
+      <div className="screen">
+        <h2>Transparencia</h2>
+        <p className="muted">Estos números se calculan en tu teléfono leyendo el contrato. Nadie, ni nosotros, puede editarlos.</p>
+        {error && <p className="bad">No se pudieron leer los números ahora. Inténtalo en un momento.</p>}
+        {!t && !error && <Skeleton rows={4} />}
+        {t && (
+          <>
+            <div className="stat-grid">
+              <div className="stat">
+                <small>Enviado</small>
+                <strong>{ch.fmtUSD(t.usd)}</strong>
+              </div>
+              <div className="stat">
+                <small>Entregado en México</small>
+                <strong>{ch.fmtMXN(t.mxn)}</strong>
+              </div>
+              <div className="stat">
+                <small>Envíos completados</small>
+                <strong>{t.completed}</strong>
+              </div>
+              <div className="stat ok">
+                <small>Ahorro de la comunidad*</small>
+                <strong>
+                  {ch.fmtUSD(t.saving[0]).replace(' USD', '')} – {ch.fmtUSD(t.saving[1])}
+                </strong>
+              </div>
+            </div>
+            <small className="muted">
+              * Contra un envío tradicional que cuesta entre 5% y 7%, contando el margen de los cajeros (nunca más de lo que permite el contrato). Aproximado.
+              {t.read < t.total && ` Cuenta los últimos ${t.read} de ${t.total} envíos.`}
+            </small>
+          </>
+        )}
+      </div>
+
+      {t && (
+        <>
+          <div className="screen">
+            <h3>Las reglas que nadie puede cambiar a escondidas</h3>
+            <div className="card">
+              <div className="row"><span>Comisión para ti</span><strong className="ok">0%</strong></div>
+              <div className="row"><span>Referencia Banxico</span><span>1 USD = {ch.fmtFx(t.referenceRate)} MXN</span></div>
+              <div className="row"><span>Margen máximo de un cajero</span><span>{ch.fmtPct(t.maxSpreadBps)}</span></div>
+              <div className="row"><span>Ningún cajero puede darte menos de</span><strong>{ch.fmtFx(t.floorRate)} MXN</strong></div>
+              <div className="row"><span>Si el cajero de México no paga</span><span>15 min y pasa al siguiente</span></div>
+              <div className="row"><span>Si no confirmas que te llegó</span><span>Se libera en 24 h</span></div>
+            </div>
+          </div>
+
+          <div className="screen">
+            <h3>Quién responde por tu dinero</h3>
+            <p className="muted">Cada cajero bloquea su propia garantía en el contrato antes de atender. Si falla, la garantía no es suya.</p>
+            <div className="card">
+              <div className="row"><span>Cajeros en EE. UU. activos</span><strong>{t.us.count}</strong></div>
+              <div className="row"><span>Su garantía</span><span>{ch.fmtUSD(t.us.collateral)}</span></div>
+              <div className="row"><span>Cajeros en México activos</span><strong>{t.mx.count}</strong></div>
+              <div className="row"><span>Su garantía</span><span>{ch.fmtUSD(t.mx.collateral)}</span></div>
+              <div className="row"><span>Garantía en uso ahora</span><span>{ch.fmtUSD(t.us.locked + t.mx.locked)}</span></div>
+              <div className="row"><span>Pasos cumplidos por los cajeros</span><span>{pct === null ? '—' : `${pct}% (${t.success} de ${t.success + t.fail})`}</span></div>
+            </div>
+          </div>
+
+          <div className="screen">
+            <h3>Los envíos</h3>
+            <div className="card">
+              <div className="row"><span>Tiempo típico hasta el SPEI</span><strong>{t.medianSeconds === null ? '—' : ch.fmtElapsed(t.medianSeconds)}</strong></div>
+              <div className="row"><span>En curso ahora</span><span>{t.inProgress}</span></div>
+              <div className="row"><span>Reservas que caducaron (sin cobro)</span><span>{t.expired}</span></div>
+              <div className="row"><span>En disputa</span><span>{t.disputed}</span></div>
+            </div>
+            {contractUrl && (
+              <a className="cta subtle" href={contractUrl} target="_blank" rel="noreferrer">
+                <span>
+                  <strong>Verifícalo tú mismo</strong>
+                  <small className="mono">Contrato {short(c.cfg.remesa)} en el explorador de bloques</small>
+                </span>
+                <Icon name="chevron" size={18} />
+              </a>
+            )}
+          </div>
+        </>
+      )}
+    </div>
+  );
+}
+
+/// "¿Cuánto llega?": Iris against a traditional remittance (5–7% between fee and exchange markup, on today's Banxico
+/// reference). A generic range from the project document, not any company's published price.
+function Comparador({ amountWei, irisMXN, referenceRate }) {
+  const [best, worst] = ch.traditionalMXN(amountWei, referenceRate);
+  const pct = (v) => `${Math.max(4, Number((v * 1000n) / irisMXN) / 10)}%`;
+  const rows = [
+    ['Iris', irisMXN, 'Comisión $0 · margen del cajero incluido', 'iris'],
+    [`Envío tradicional (${ch.TRADITIONAL_BPS[0] / 100}%)`, best, 'En el mejor caso', ''],
+    [`Envío tradicional (${ch.TRADITIONAL_BPS[1] / 100}%)`, worst, 'Con el costo más alto del rango', ''],
+  ];
+  return (
+    <div className="card comparador">
+      <h3>¿Cuánto llega a México?</h3>
+      <ul>
+        {rows.map(([label, v, hint, cls]) => (
+          <li key={label} className={cls}>
+            <span className="cmp-head">
+              <span>{label}</span>
+              <strong>{ch.fmtMXN(v)}</strong>
+            </span>
+            <span className="cmp-bar">
+              <span style={{ width: pct(v) }} />
+            </span>
+            <small className="muted">{hint}</small>
+          </li>
+        ))}
+      </ul>
+      <p className="cmp-total">
+        <Icon name="bolt" size={18} />
+        <span>
+          Con Iris llegan <strong>{ch.fmtMXN(irisMXN - best)}</strong> a <strong>{ch.fmtMXN(irisMXN - worst)}</strong> más.
+        </span>
+      </p>
+      <small className="muted">Comparación aproximada con la referencia Banxico de hoy. No es el precio de una empresa en particular.</small>
+    </div>
+  );
+}
+
+// ---------- MX -> US: "Enviar a EE. UU." (RemesaInversa) ----------
+// The mirror of Enviar: pesos by SPEI in Mexico, dollars by Zelle in the US, through cashiers who compete and lock
+// collateral. Both banks are simulated, like the rest of the demo. In the browser demo the sender is "nieta"
+// (México) and the recipient "abuelita" (EE. UU.); in the Polkadot App both are the person's one account.
+
+const INV_STATUS_ES = {
+  Reserved: 'Esperando tu SPEI',
+  Assigned: 'Cajero de EE. UU. pagando',
+  Paid: 'Zelle enviado',
+  Confirmed: 'Entregado',
+  Disputed: 'En disputa (congelado)',
+  Expired: 'Caducado',
+};
+const INV_QUICK = ['500', '1000', '2000', '5000'];
+const INV_MIN_MXN = 20;
+const INV_POLL_MS = 4000;
+
+/// Polls RemesaInversa for one account: market, simulated USD balance and its MX -> US transfers.
+function useInverse(c, me, state, tick) {
+  const [data, setData] = useState(null);
+  const [error, setError] = useState(null);
+  useEffect(() => {
+    if (!c.cfg.inversa || !me) return;
+    let alive = true;
+    const load = () =>
+      ch
+        .readInverse(c, me, { referenceRate: state.referenceRate, maxSpreadBps: state.maxSpreadBps })
+        .then((d) => alive && (setData(d), setError(null)))
+        .catch((e) => alive && setError(ch.errorText(e)));
+    load();
+    const t = setInterval(load, INV_POLL_MS);
+    return () => {
+      alive = false;
+      clearInterval(t);
+    };
+  }, [c, me, state.referenceRate, state.maxSpreadBps, tick]);
+  return { data, error };
+}
+
+function EnviarUSA({ ctx, link }) {
+  const { c, state, busy, run, now } = ctx;
+  const sender = c.addr.nieta;
+  const receiver = c.addr.abuelita;
+  const [tick, setTick] = useState(0);
+  const mine = useInverse(c, sender, state, tick);
+  const theirs = useInverse(c, receiver === sender ? null : receiver, state, tick);
+  const inbox = receiver === sender ? mine.data : theirs.data;
+
+  const [step, setStep] = useState('monto');
+  const [amount, setAmount] = useState('');
+  const [key, setKey] = useState('');
+  const [to, setTo] = useState(null); // { address, profile } once the username resolves
+  const [q, setQ] = useState(null);
+  const [dismissed, setDismissed] = useState(null);
+
+  const typed = parseAmount(amount);
+  const tooSmall = !!typed && typed < ch.parseUnits(String(INV_MIN_MXN), 18);
+  const amountWei = tooSmall ? null : typed;
+  useEffect(() => {
+    setQ(null);
+    if (!amountWei || !c.cfg.inversa) return;
+    let alive = true;
+    const t = setTimeout(() => ch.quoteInverse(c, amountWei).then((x) => alive && setQ(x)).catch(() => alive && setQ(null)), 300);
+    return () => {
+      alive = false;
+      clearTimeout(t);
+    };
+  }, [c, amountWei]);
+  useEffect(() => {
+    setTo(null);
+    const k = key.trim().replace(/^@/, '').toLowerCase();
+    if (k.length < 3) return;
+    let alive = true;
+    const t = setTimeout(async () => {
+      try {
+        const address = await ch.resolveUsername(c, k);
+        if (!alive || !address || address === ZERO) return alive && setTo({ address: null });
+        const profile = await ch.getProfile(c, address);
+        if (alive) setTo({ address, profile });
+      } catch {
+        if (alive) setTo({ address: null });
+      }
+    }, 350);
+    return () => {
+      alive = false;
+      clearTimeout(t);
+    };
+  }, [c, key]);
+
+  if (!c.cfg.inversa)
+    return (
+      <div className="screen">
+        <h2>Enviar a EE. UU.</h2>
+        <Empty icon="send" title="Muy pronto" hint="Esta versión todavía no tiene el contrato de envíos de México a EE. UU." />
+      </div>
+    );
+
+  const noCashier = !!amountWei && !!q && (q.mx === ZERO || q.us === ZERO);
+  const amountOk = !!amountWei && !!q && !noCashier;
+  const rate = mine.data?.rate ?? 0n; // MXN per USD received
+  // amountWei can be empty for one render while an old quote is still in q (e.g. right after sending).
+  const effRate = amountWei && q && !noCashier && q.amountUSD > 0n ? (amountWei * ch.RATE_SCALE) / q.amountUSD : 0n;
+  const keyOk = !!to?.address && to.address !== sender;
+  const current = (mine.data?.transfers ?? []).find((t) => t.sender === sender && t.id !== dismissed && ['Reserved', 'Assigned', 'Paid', 'Expired'].includes(t.statusName));
+  const incoming = (inbox?.transfers ?? []).filter((t) => t.recipient === receiver && ['Assigned', 'Paid'].includes(t.statusName));
+  const done = (inbox?.transfers ?? []).filter((t) => t.recipient === receiver && ['Confirmed', 'Disputed'].includes(t.statusName)).slice(0, 5);
+  const refresh = () => setTick((x) => x + 1);
+
+  const reserve = async () => {
+    const tx = await run('Reservando tu envío', () => ch.send(c, 'nieta', 'inversa', 'reserve', [key.trim().replace(/^@/, '').toLowerCase(), amountWei]));
+    if (tx) {
+      setStep('monto');
+      setAmount('');
+      setKey('');
+      refresh();
+    }
+  };
+
+  return (
+    <div className="stack inversa">
+      <div className="screen">
+        {current ? (
+          <InverseTracker ctx={ctx} t={current} usRate={mine.data?.market?.us?.rate ?? 0n} onNew={() => (setDismissed(current.id), refresh())} onChange={refresh} />
+        ) : (
+          <>
+            <div className="steps" aria-label={`Paso ${['monto', 'para', 'revisar'].indexOf(step) + 1} de 3`}>
+              {['Monto', 'Destinatario', 'Revisar'].map((s, i) => {
+                const at = ['monto', 'para', 'revisar'].indexOf(step);
+                return (
+                  <div key={s} className={`step${i < at ? ' done' : ''}${i === at ? ' now' : ''}`}>
+                    <span className="bar-fill" />
+                    <small>{s}</small>
+                  </div>
+                );
+              })}
+            </div>
+
+            {step === 'monto' && (
+              <>
+                <h2>Enviar a EE. UU.</h2>
+                <p className="muted">Pagas en pesos por SPEI y tu familiar recibe dólares por Zelle. Sin comisión.</p>
+                <div className="fx">
+                  <label className="fx-row">
+                    <span className="fx-label">Envías</span>
+                    <span className="fx-line">
+                      <span className="fx-prefix">$</span>
+                      <input className="fx-input" inputMode="decimal" autoFocus value={ch.showAmount(amount)} onChange={(e) => setAmount(ch.cleanAmount(e.target.value))} aria-label="Monto en pesos" />
+                      <span className="fx-cur">
+                        <Flag country="MX" /> MXN
+                      </span>
+                    </span>
+                  </label>
+                  <div className="fx-sep">
+                    <span className="fx-rate">
+                      {rate ? `1 USD = ${ch.fmtFx(rate)} MXN` : '—'} · <span className="ok">Comisión $0</span>
+                    </span>
+                    {rate > 0n && state.referenceRate > 0n && <span className="fx-ref">Banxico hoy: {ch.fmtFx(state.referenceRate)}</span>}
+                  </div>
+                  <div className="fx-row">
+                    <span className="fx-label">Recibe</span>
+                    <span className="fx-line">
+                      <Money text={q?.amountUSD && !noCashier ? ch.fmtUSD(q.amountUSD).replace(' USD', '') : '$0.00'} className="fx-out" />
+                      <span className="fx-cur">
+                        <Flag country="US" /> USD
+                      </span>
+                    </span>
+                  </div>
+                </div>
+                <div className="amount-chips">
+                  {INV_QUICK.map((a) => (
+                    <button key={a} type="button" className={amount === a ? 'on' : ''} onClick={() => (haptic(6), setAmount(a))}>
+                      ${Number(a).toLocaleString('es-MX')}
+                    </button>
+                  ))}
+                </div>
+                {tooSmall && <small className="bad">El mínimo por envío es ${INV_MIN_MXN} MXN.</small>}
+                {noCashier && amountWei && <small className="bad">Ningún cajero puede atender {ch.fmtMXN(amountWei)} ahora. Prueba con un monto menor.</small>}
+                <button type="button" className="primary big-btn" disabled={!amountOk} onClick={() => setStep('para')}>
+                  Continuar
+                </button>
+              </>
+            )}
+
+            {step === 'para' && (
+              <>
+                <h2>¿Quién recibe en EE. UU.?</h2>
+                <label className="search-field">
+                  <Icon name="user" size={18} />
+                  <input value={key} autoCapitalize="none" spellCheck={false} placeholder="Escribe su @usuario" onChange={(e) => setKey(e.target.value.trim().replace(/^@/, '').toLowerCase())} />
+                </label>
+                {to?.address && to.address !== sender && (
+                  <div className="pick-card">
+                    <Avatar profile={to.profile} size={44} />
+                    <span className="move-main">
+                      <strong className="move-title">{to.profile.name || `@${to.profile.username}`}</strong>
+                      <small className="muted">@{to.profile.username}</small>
+                    </span>
+                    <span className="ok pick-check" aria-hidden="true">
+                      ✓
+                    </span>
+                  </div>
+                )}
+                {to?.address === sender && <small className="bad">Ese eres tú: escribe el @usuario de quien recibe.</small>}
+                {to && !to.address && key.length >= 3 && <small className="bad">No encontramos a @{key}.</small>}
+                <div className="actions">
+                  <button type="button" onClick={() => setStep('monto')}>
+                    Atrás
+                  </button>
+                  <button type="button" className="primary" disabled={!keyOk} onClick={() => setStep('revisar')}>
+                    Continuar
+                  </button>
+                </div>
+              </>
+            )}
+
+            {step === 'revisar' && amountOk && keyOk && (
+              <>
+                <h2>Revisa tu envío</h2>
+                <div className="review-hero">
+                  <Avatar profile={to.profile} size={56} />
+                  <small className="muted">@{to.profile.username} recibe</small>
+                  <Money text={ch.fmtUSD(q.amountUSD).replace(' USD', '')} className="review-amount" />
+                  <span className="fx-cur">
+                    <Flag country="US" /> USD
+                  </span>
+                </div>
+                <div className="card review">
+                  <div className="row"><span>Tú envías</span><strong>{ch.fmtMXN(amountWei)}</strong></div>
+                  <div className="row"><span>Tipo de cambio</span><span>1 USD = {ch.fmtFx(effRate)} MXN</span></div>
+                  {state.referenceRate > 0n && <div className="row"><span>Referencia Banxico</span><span>1 USD = {ch.fmtFx(state.referenceRate)} MXN</span></div>}
+                  <div className="row"><span>Comisión</span><span className="ok">$0.00</span></div>
+                  <div className="row"><span>Pagas con</span><span>SPEI <Simulado /></span></div>
+                  <div className="row"><span>Llega por</span><span>Zelle <Simulado /></span></div>
+                </div>
+                <div className="guarantee">
+                  <Icon name="shield" size={18} />
+                  <span>Al confirmar, el cajero de México <strong>aparta su garantía en el contrato</strong> y tu tipo de cambio queda fijo por 15 minutos.</span>
+                </div>
+                <div className="actions">
+                  <button type="button" onClick={() => setStep('para')}>
+                    Atrás
+                  </button>
+                  <button type="button" className="primary pay" disabled={!!busy} onClick={() => (haptic(8), reserve())}>
+                    Enviar {ch.fmtMXN(amountWei)}
+                  </button>
+                </div>
+              </>
+            )}
+          </>
+        )}
+        {mine.error && <small className="bad">No se pudo leer el contrato ahora. Reintentando…</small>}
+      </div>
+
+      <div className="screen">
+        <div className="section-head">
+          <h3>Te enviaron desde México</h3>
+          <span className="muted">
+            Saldo Zelle <Simulado />: <strong>{inbox ? ch.fmtUSD(inbox.usdBalance) : '…'}</strong>
+          </span>
+        </div>
+        {inbox === null && <Skeleton rows={2} />}
+        {inbox && incoming.length === 0 && done.length === 0 && <p className="muted">Cuando alguien en México te envíe dinero, lo verás aquí.</p>}
+        {incoming.map((t) => (
+          <InverseIncoming key={String(t.id)} ctx={ctx} t={t} onChange={refresh} />
+        ))}
+        {done.length > 0 && (
+          <ul className="moves">
+            {done.map((t) => (
+              <li key={String(t.id)} className="move">
+                <span className="move-icon in" aria-hidden="true">
+                  <Icon name="receive" size={18} />
+                </span>
+                <span className="move-main">
+                  <span className="move-title">{ch.fmtUSD(t.amountUSD)}</span>
+                  <small className="muted">
+                    {INV_STATUS_ES[t.statusName]} · {fmtDate(t.paidAt || t.createdAt)}
+                  </small>
+                </span>
+              </li>
+            ))}
+          </ul>
+        )}
+      </div>
+    </div>
+  );
+}
+
+/// The sender's open MX -> US transfer: where to pay by SPEI, then each step as the cashiers move it.
+function InverseTracker({ ctx, t, usRate, onNew, onChange }) {
+  const { c, busy, run, now } = ctx;
+  const name = useNames(c, [t.recipient, t.cashierMX, t.cashierUS]);
+  const [mxInfo, setMxInfo] = useState(null);
+  useEffect(() => {
+    ch.getInverseCashier(c, t.cashierMX).then((k) => setMxInfo(k.bankInfo)).catch(() => setMxInfo(''));
+  }, [c, t.cashierMX]);
+  const left = Number(t.deadline) - now;
+  const steps = [
+    ['Envío creado', 'El cajero de México apartó su garantía', true],
+    ['SPEI recibido', 'Un cajero en EE. UU. tomó tu envío', ['Assigned', 'Paid'].includes(t.statusName)],
+    ['Zelle enviado', 'El dólar llegó a su cuenta', t.statusName === 'Paid'],
+  ];
+  if (t.statusName === 'Expired')
+    return (
+      <div className="result-hero">
+        <h2>La reserva caducó</h2>
+        <p className="muted">No se cobró nada y la garantía del cajero se liberó.</p>
+        <button type="button" className="primary big-btn" onClick={onNew}>
+          Nuevo envío
+        </button>
+      </div>
+    );
+  return (
+    <>
+      <h2>{t.statusName === 'Paid' ? '¡Llegó a EE. UU.!' : 'Tu envío a EE. UU.'}</h2>
+      <div className="review-hero">
+        <small className="muted">{name(t.recipient)} recibe</small>
+        {/* Until a US cashier is assigned the exact dollars are not fixed: show the estimate with today's best one. */}
+        <Money text={ch.fmtUSD(t.amountUSD || (t.usdtAmount * usRate) / ch.RATE_SCALE).replace(' USD', '')} className="review-amount" />
+        <span className="fx-cur">
+          <Flag country="US" /> USD {t.amountUSD ? '' : 'aprox.'}
+        </span>
+      </div>
+      {t.statusName === 'Reserved' && (
+        <div className="bank spei">
+          <div className="bank-head">
+            Paga por SPEI · envío #{String(t.id)} <Simulado />
+          </div>
+          <div className="row">
+            <span>A</span>
+            <span>{mxInfo ?? '…'}</span>
+          </div>
+          <div className="amount">{ch.fmtMXN(t.amountMXN)}</div>
+          <div className="row muted">
+            <span>El cajero suelta</span>
+            <span>{ch.fmtUSD(t.usdtAmount).replace(' USD', '')} en dólar digital</span>
+          </div>
+          {left > 0 ? (
+            <small className={left < 120 ? 'bad' : 'muted'}>En la demo el SPEI es simulado: el cajero lo confirma solo. Plazo: {mmss(left)}</small>
+          ) : (
+            <button type="button" disabled={!!busy} onClick={() => run('Liberando la reserva', () => ch.send(c, 'nieta', 'inversa', 'expireReservation', [t.id])).then(onChange)}>
+              Liberar y empezar de nuevo
+            </button>
+          )}
+        </div>
+      )}
+      <ol className="timeline-v">
+        {steps.map(([title, hint, ok], i) => (
+          <li key={title} className={ok ? 'done' : steps[i - 1]?.[2] ? 'now' : ''}>
+            <span className="tl-dot" aria-hidden="true" />
+            <span className="tl-text">
+              <strong>{title}</strong>
+              <small className="muted">{hint}</small>
+            </span>
+          </li>
+        ))}
+      </ol>
+      <div className="card">
+        <div className="row"><span>Enviaste</span><span>{ch.fmtMXN(t.amountMXN)}</span></div>
+        <div className="row"><span>Dólar digital</span><span>{ch.fmtUSD(t.usdtAmount)}</span></div>
+        <div className="row"><span>Comisión</span><span className="ok">$0.00</span></div>
+        {t.folio && <div className="row"><span>Confirmación Zelle</span><span className="mono">{t.folio}</span></div>}
+        <div className="row"><span>Cajero México</span><span>{name(t.cashierMX)}</span></div>
+        {t.cashierUS !== ZERO && <div className="row"><span>Cajero EE. UU.</span><span>{name(t.cashierUS)}</span></div>}
+      </div>
+      {t.statusName === 'Paid' && (
+        <button type="button" className="primary big-btn" onClick={onNew}>
+          Nuevo envío
+        </button>
+      )}
+    </>
+  );
+}
+
+/// For the person in the US: money coming from Mexico, and "me llegó" / "no me llegó" once the Zelle is sent.
+function InverseIncoming({ ctx, t, onChange }) {
+  const { c, busy, run } = ctx;
+  const name = useNames(c, [t.sender]);
+  const act = (label, fn) => run(label, () => ch.send(c, 'abuelita', 'inversa', fn, [t.id])).then(onChange);
+  return (
+    <div className={`notice ${t.statusName === 'Paid' ? '' : 'wait'} inv-incoming`}>
+      {t.statusName === 'Assigned' ? (
+        <span>
+          <Loader /> {name(t.sender)} te está enviando dinero desde México. Un cajero en EE. UU. está pagando tu Zelle.
+        </span>
+      ) : (
+        <>
+          <span>
+            <strong>Recibiste {ch.fmtUSD(t.amountUSD)}</strong> por Zelle <Simulado /> de {name(t.sender)}. Confirmación <span className="mono">{t.folio}</span>.
+          </span>
+          <div className="actions">
+            <button type="button" className="primary" disabled={!!busy} onClick={() => act('Confirmando', 'confirm')}>
+              Sí, me llegó
+            </button>
+            <button type="button" disabled={!!busy} onClick={() => act('Avisando que no llegó', 'dispute')}>
+              No me llegó
+            </button>
+          </div>
+          <small className="muted">Si no respondes en 24 h, el contrato lo da por recibido.</small>
+        </>
+      )}
     </div>
   );
 }
@@ -1292,6 +1851,29 @@ function Inicio({ ctx, roles, link, start, onExit }) {
         </a>
       </div>
 
+      {c.cfg.inversa && (
+        <a className="cta subtle transparency-cta" href={`#${link('eeuu')}`}>
+          <span className="quick-icon">
+            <Flag country="US" size={22} />
+          </span>
+          <span>
+            <strong>{sender ? 'Recibe dólares desde México' : 'Envía dinero a EE. UU.'}</strong>
+            <small>{sender ? 'Pesos por SPEI en México, dólares por Zelle aquí. Sin comisión.' : 'Pagas en pesos por SPEI y llegan dólares por Zelle. Sin comisión.'}</small>
+          </span>
+          <Icon name="chevron" size={18} />
+        </a>
+      )}
+      <a className="cta subtle transparency-cta" href={`#${link('transparencia')}`}>
+        <span className="quick-icon">
+          <Icon name="shield" />
+        </span>
+        <span>
+          <strong>Reglas públicas, números en vivo</strong>
+          <small>Cuánto se ha enviado, cuánto se ahorró y quién responde por tu dinero.</small>
+        </span>
+        <Icon name="chevron" size={18} />
+      </a>
+
       {sender && (
         <section className="screen section">
           <div className="section-head">
@@ -1815,6 +2397,11 @@ function Enviar({ ctx, link, step: routeStep, goStep }) {
                 </button>
               ))}
             </div>
+            {q?.amountMXN > 0n && !noCashier && ref > 0n && saving[1] > 0n && (
+              <small className="compare-hint">
+                <Icon name="bolt" size={14} /> Tu familia recibe hasta <strong>{ch.fmtMXN(q.amountMXN - ch.traditionalMXN(amountWei, ref)[1])}</strong> más que con un envío tradicional.
+              </small>
+            )}
             {tooSmall && <small className="bad">El mínimo por envío es {ch.fmtUSD(ch.parseUnits(String(ch.MIN_SEND_USD), 18))}.</small>}
             {amount && !typed && <small className="bad">Escribe un monto válido, por ejemplo 100.</small>}
             {noCashier && amountWei && (
@@ -1965,15 +2552,7 @@ function Enviar({ ctx, link, step: routeStep, goStep }) {
                 <span>Normalmente menos de 1 minuto</span>
               </div>
             </div>
-            {ref > 0n && saving[1] > 0n && (
-              <div className="saving">
-                <Icon name="bolt" size={18} />
-                <span>
-                  Ahorras aprox. <strong>{saving[0] === saving[1] ? ch.fmtUSD(saving[1]) : `${ch.fmtUSD(saving[0]).replace(' USD', '')} – ${ch.fmtUSD(saving[1])}`}</strong>{' '}
-                  frente a un envío tradicional, que cobra de {ch.TRADITIONAL_BPS[0] / 100}% a {ch.TRADITIONAL_BPS[1] / 100}%.
-                </span>
-              </div>
-            )}
+            {ref > 0n && saving[1] > 0n && <Comparador amountWei={amountWei} irisMXN={q.amountMXN} referenceRate={ref} />}
             <div className="guarantee">
               <Icon name="shield" size={18} />
               <span>Al confirmar, tu tipo de cambio queda <strong>garantizado por 15 minutos</strong> y la garantía del cajero se aparta en el contrato.</span>
@@ -3035,12 +3614,95 @@ function notificationsFor(rows, me, name) {
   }
   return out;
 }
+// ---------- phone notifications (Polkadot App) ----------
+// Which changes are worth a phone notification: money coming or arriving, and anything that went wrong. Not the
+// person's own steps (creating a transfer, confirming it).
+const PUSH_KEY = 'iris.push.on';
+const pushedKey = (me) => `iris.pushed.${me}`;
+const pushWorthy = (n, me) =>
+  n.t.recipient === me ? ['Assigned', 'Paid'].includes(n.t.statusName) : ['Assigned', 'Paid', 'Expired', 'Disputed'].includes(n.t.statusName);
+const REMIND_BEFORE_RELEASE_S = 60 * 60; // the "confirma que te llegó" reminder fires 1 h before the 24 h auto-release
+
+/// Inside the Polkadot App, with notifications on: watches the person's newest transfers and sends a phone
+/// notification for each new step. The first look only remembers what is there (no flood of old news).
+function PushWatcher({ ctx, me }) {
+  const { c, state } = ctx;
+  const mine = state.transfers.filter((t) => t.sender === me || t.recipient === me);
+  const name = useNames(c, mine.flatMap((t) => [t.sender, t.recipient]));
+  const sig = mine.map((t) => `${t.id}:${t.status}`).join(',');
+  useEffect(() => {
+    if (LS.get(PUSH_KEY) !== true || !me) return;
+    const items = notificationsFor(mine, me, name).filter((n) => pushWorthy(n, me));
+    const stored = LS.get(pushedKey(me));
+    const done = new Set(stored ?? []);
+    const fresh = stored ? items.filter((n) => !done.has(notifSig(n))) : [];
+    for (const n of items) done.add(notifSig(n));
+    LS.set(pushedKey(me), [...done].slice(-200));
+    if (!fresh.length) return;
+    import('./host.js').then(async (m) => {
+      for (const n of fresh) {
+        await m.pushNotification(`Iris · ${n.title}. ${n.body}`);
+        // Money received: remind to confirm it before the contract releases it on its own.
+        if (n.t.recipient === me && n.t.statusName === 'Paid' && n.t.paidAt > 0n) {
+          const at = (Number(n.t.paidAt) + Number(ch.AUTO_RELEASE_SECONDS) - REMIND_BEFORE_RELEASE_S) * 1000;
+          if (at > Date.now()) await m.pushNotification('Iris · ¿Ya te llegó tu dinero? Confírmalo en Movimientos, o se liberará solo en 1 hora.', at);
+        }
+      }
+    });
+  }, [sig, me]);
+  return null;
+}
+
+/// Avisos: turn phone notifications on or off (Polkadot App only).
+function PushToggle({ ctx }) {
+  const [on, setOn] = useState(() => LS.get(PUSH_KEY) === true);
+  const [note, setNote] = useState(null);
+  const [asking, setAsking] = useState(false);
+  if (!ctx.inHost) return null;
+  const enable = async () => {
+    setAsking(true);
+    setNote(null);
+    try {
+      const m = await import('./host.js');
+      const ok = await m.askNotifications();
+      if (ok) {
+        LS.set(PUSH_KEY, true);
+        setOn(true);
+        await m.pushNotification('Iris · Listo: te avisaremos cuando tu dinero avance o te llegue un envío.');
+      } else
+        setNote(ok === false ? 'Sin ese permiso no podemos avisarte. Puedes activarlo cuando quieras.' : 'Tu Polkadot App no permite notificaciones todavía.');
+    } finally {
+      setAsking(false);
+    }
+  };
+  const disable = () => {
+    LS.set(PUSH_KEY, false);
+    setOn(false);
+  };
+  return (
+    <div className={`notice-soft with-icon push-toggle${on ? ' on' : ''}`}>
+      <Icon name="bell" size={18} />
+      <span>{on ? 'Notificaciones activadas en tu teléfono.' : 'Recibe una notificación en tu teléfono cuando llegue o avance tu dinero.'}</span>
+      {on ? (
+        <button type="button" className="link" onClick={disable}>
+          Desactivar
+        </button>
+      ) : (
+        <button type="button" className="small-btn primary" disabled={asking} onClick={enable}>
+          {asking ? 'Pidiendo permiso…' : 'Activar'}
+        </button>
+      )}
+      {note && <small className="muted push-note">{note}</small>}
+    </div>
+  );
+}
+
 // "Read" marker per account: the notifications seen last time (id + status).
 const seenKey = (me) => `iris.seen.${me}`;
 
 /// Deletes what this device keeps for an account (on "Cerrar sesión" with "borrar mis datos").
 function forgetDevice(address) {
-  for (const k of [contactsKey(address), myClabeKey(address), seenKey(address)]) {
+  for (const k of [contactsKey(address), myClabeKey(address), seenKey(address), pushedKey(address)]) {
     try {
       localStorage.removeItem(k);
     } catch {}
@@ -3064,6 +3726,7 @@ function Avisos({ ctx, role, link }) {
   return (
     <div className="screen">
       <h2>Avisos</h2>
+      <PushToggle ctx={ctx} />
       {list === null && <Skeleton rows={4} />}
       {list && items.length === 0 && <Empty icon="bell" title="Sin avisos por ahora" hint="Aquí te avisamos cuando tu dinero avance o te llegue un envío." />}
       <ul className="moves">

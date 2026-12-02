@@ -3,7 +3,7 @@ import { createPublicClient, createWalletClient, decodeErrorResult, defineChain,
 import { privateKeyToAccount } from 'viem/accounts';
 import contracts from './contracts.json' with { type: 'json' };
 
-export const { MockUSD, Remesa } = contracts;
+export const { MockUSD, Remesa, RemesaInversa } = contracts;
 export const RATE_SCALE = 1_000_000n;
 export const STATUS = ['None', 'Reserved', 'Assigned', 'Paid', 'Confirmed', 'Disputed', 'Expired'];
 export const ROLES = ['abuelita', 'cajeroUS', 'cajeroMX', 'nieta'];
@@ -20,6 +20,9 @@ export const DEMO = {
   us: { rate: 995_000n, maxAmount: parseUnits('2000', 18), collateral: parseUnits('5000', 18), bankInfo: 'Chelsea · Zelle: chelsea@remesa.demo' },
   mx: { rate: 16_830_000n, maxAmount: parseUnits('2000', 18), collateral: parseUnits('5000', 18), bankInfo: 'Rubén · Banco MX (SPEI)' },
   nieta: { nickname: 'maria', name: 'María', clabe: '012180001234567899' },
+  // MX -> US (RemesaInversa): the MX cashier sells digital USD 1% above the reference; the US cashier pays 0.995 USD
+  // by Zelle per digital USD. Same max and collateral as above.
+  inv: { mxMarginBps: 100n, usRate: 995_000n, mxBankInfo: 'Rubén · Banco MX (SPEI)', usBankInfo: 'Chelsea · Zelle' },
 };
 
 export function connect(cfg) {
@@ -41,10 +44,15 @@ export async function send(c, role, contract, functionName, args = []) {
   // Inside the Polkadot App this role signs with its Product account (see host.js).
   const host = c.host?.[role];
   if (host) {
-    if (contract !== 'remesa') throw new Error(`${functionName}: solo Remesa se firma desde la Polkadot App`);
-    return host(functionName, args);
+    if (contract !== 'remesa' && contract !== 'inversa') throw new Error(`${functionName}: solo Remesa se firma desde la Polkadot App`);
+    return host(functionName, args, contract);
   }
-  const { address, abi } = contract === 'usd' ? { address: c.cfg.usd, abi: MockUSD.abi } : { address: c.cfg.remesa, abi: Remesa.abi };
+  const { address, abi } =
+    contract === 'usd'
+      ? { address: c.cfg.usd, abi: MockUSD.abi }
+      : contract === 'inversa'
+        ? { address: c.cfg.inversa, abi: RemesaInversa.abi }
+        : { address: c.cfg.remesa, abi: Remesa.abi };
   const { request } = await c.pub.simulateContract({ address, abi, functionName, args, account: c.accounts[role] });
   const hash = await c.wallets[role].writeContract(request);
   const receipt = await c.pub.waitForTransactionReceipt({ hash });
@@ -55,7 +63,12 @@ export async function send(c, role, contract, functionName, args = []) {
 const read = (c, functionName, args = []) => c.pub.readContract({ address: c.cfg.remesa, abi: Remesa.abi, functionName, args });
 const readUsd = (c, functionName, args = []) => c.pub.readContract({ address: c.cfg.usd, abi: MockUSD.abi, functionName, args });
 
-const ERRORS_ABI = [...Remesa.abi, ...MockUSD.abi].filter((x) => x.type === 'error');
+const readInv = (c, functionName, args = []) => c.pub.readContract({ address: c.cfg.inversa, abi: RemesaInversa.abi, functionName, args });
+
+// Both remittance contracts share most error names; each name is decoded once.
+const ERRORS_ABI = [...Remesa.abi, ...MockUSD.abi, ...RemesaInversa.abi]
+  .filter((x) => x.type === 'error')
+  .filter((x, i, all) => all.findIndex((y) => y.name === x.name) === i);
 
 /// Contract error name (e.g. "UnknownKey") from a viem error; Ganache only returns the raw selector.
 export function errorText(e) {
@@ -397,6 +410,7 @@ export async function setupDemo(c, log = console.log) {
     await send(c, 'abuelita', 'remesa', 'setBankKey', [k.pub]);
     c.cfg.keys.bank = k.priv;
   }
+  if (c.cfg.inversa) await setupInverse(c, log);
   if ((await resolveKey(c, DEMO.nieta.nickname)) !== c.addr.nieta) {
     log('Registrando a la nieta (CLABE cifrada)…');
     const ref = await sealClabe(DEMO.nieta.clabe, await bankKey(c));
@@ -425,6 +439,7 @@ export async function cashierTick(c, log = console.log) {
       log(`#${id}: ${errorText(e)}`);
     }
   }
+  if (c.cfg.inversa) await inverseCashierTick(c, log, block.timestamp);
 }
 
 /// Seconds after "Paid" when anyone may release the transfer if the recipient never confirmed (Remesa.AUTO_RELEASE).
@@ -451,6 +466,18 @@ export async function autoReleaseTick(c, log = console.log) {
       await send(c, 'cajeroMX', 'remesa', 'autoRelease', [id]);
     } catch (e) {
       log(`#${id}: ${errorText(e)}`);
+    }
+  }
+  if (!c.cfg.inversa) return;
+  // MX -> US: the US cashier is the one waiting for its digital USD.
+  for (const id of new Set(await readInv(c, 'movementsOf', [c.addr.cajeroUS]))) {
+    const t = await getInverseTransfer(c, id);
+    if (!canAutoRelease(t, block.timestamp)) continue;
+    try {
+      log(`inversa #${id}: 24 h sin confirmar, liberando…`);
+      await send(c, 'cajeroUS', 'inversa', 'autoRelease', [id]);
+    } catch (e) {
+      log(`inversa #${id}: ${errorText(e)}`);
     }
   }
 }
@@ -488,6 +515,13 @@ export const TRADITIONAL_BPS = [500, 700];
 export function savingVsTraditional(amountWei, totalBps) {
   const save = (bps) => (bps > totalBps ? (amountWei * BigInt(bps - totalBps)) / 10_000n : 0n);
   return [save(TRADITIONAL_BPS[0]), save(TRADITIONAL_BPS[1])];
+}
+
+/// What the family would get in MXN with a traditional remittance that costs 5–7% (fee plus exchange markup) on
+/// today's Banxico reference: [best case, worst case], in MXN wei. A generic range, not any company's price.
+export function traditionalMXN(amountWei, referenceRate) {
+  const atRef = (amountWei * referenceRate) / RATE_SCALE;
+  return TRADITIONAL_BPS.map((bps) => (atRef * BigInt(10_000 - bps)) / 10_000n);
 }
 
 // ---------- how long a transfer takes ----------
@@ -581,4 +615,182 @@ export async function getTicket(c, id) {
     steps.push({ event: l.eventName, txHash: l.transactionHash, block: l.blockNumber, time: Number(b.timestamp) });
   }
   return { ...t, steps };
+}
+
+// ---------- transparency: the network's numbers, read from the contract ----------
+// Nothing here is stored by us: every figure is computed from Remesa's public state, so anyone can check it.
+
+export const TRANSPARENCY_LIMIT = 300; // newest transfers read (a production version would index events)
+
+/// Pure: turns transfers and cashiers into the numbers the "Transparencia" screen shows.
+/// transfers: getTransfer rows; cashiers: readMarket's byAddress values; referenceRate: MXN per USD (RATE_SCALE).
+export function summarizeTransparency({ transfers, cashiers, referenceRate, maxSpreadBps, nextId }) {
+  const done = transfers.filter((t) => ['Paid', 'Confirmed'].includes(t.statusName));
+  const count = (s) => transfers.filter((t) => t.statusName === s).length;
+  const sum = (rows, f) => rows.reduce((a, t) => a + f(t), 0n);
+  const usd = sum(done, (t) => t.amountUSD);
+  const mxn = sum(done, (t) => t.amountMXN);
+  // Saving against a traditional remittance (5–7%), per transfer. The cashier's margin is measured against today's
+  // reference but capped at maxSpreadBps: the contract did not let any cashier go past it when the transfer was made
+  // (an old transfer at an old, lower rate would otherwise look like a huge margin).
+  const saving = done.reduce(
+    (acc, t) => {
+      const rate = t.amountUSD > 0n ? (t.amountMXN * RATE_SCALE) / t.amountUSD : 0n;
+      const margin = Math.min(marginBps(rate, referenceRate), Number(maxSpreadBps));
+      const [lo, hi] = savingVsTraditional(t.amountUSD, margin);
+      return [acc[0] + lo, acc[1] + hi];
+    },
+    [0n, 0n],
+  );
+  const times = done.filter((t) => t.paidAt > 0n && t.createdAt > 0n).map((t) => Number(t.paidAt - t.createdAt));
+  const sorted = [...times].sort((a, b) => a - b);
+  const median = sorted.length ? sorted[Math.floor(sorted.length / 2)] : null;
+  const live = cashiers.filter((k) => k.registered && k.approved && k.active);
+  const side = (kind) => {
+    const rows = live.filter((k) => k.kind === kind);
+    return {
+      count: rows.length,
+      collateral: sum(rows, (k) => k.collateral),
+      locked: sum(rows, (k) => k.locked),
+      best: rows.reduce((b, k) => (k.rate > (b?.rate ?? 0n) ? k : b), null),
+    };
+  };
+  const success = cashiers.reduce((a, k) => a + Number(k.successCount), 0);
+  const fail = cashiers.reduce((a, k) => a + Number(k.failCount), 0);
+  return {
+    total: Number(nextId),
+    read: transfers.length,
+    completed: done.length,
+    inProgress: count('Reserved') + count('Assigned'),
+    expired: count('Expired'),
+    disputed: count('Disputed'),
+    usd,
+    mxn,
+    saving,
+    medianSeconds: median,
+    us: side(0),
+    mx: side(1),
+    success,
+    fail,
+    referenceRate,
+    maxSpreadBps: Number(maxSpreadBps),
+    floorRate: (referenceRate * (10_000n - BigInt(maxSpreadBps))) / 10_000n,
+  };
+}
+
+/// Reads the contract and summarizes it (summarizeTransparency). Transfers are read newest first, in small batches.
+export async function readTransparency(c, limit = TRANSPARENCY_LIMIT) {
+  const [referenceRate, maxSpreadBps, nextId] = await Promise.all([read(c, 'referenceRate'), read(c, 'maxSpreadBps'), read(c, 'nextId')]);
+  const ids = [];
+  for (let i = nextId; i > 0n && ids.length < limit; i--) ids.push(i);
+  const transfers = [];
+  for (let i = 0; i < ids.length; i += 25) transfers.push(...(await Promise.all(ids.slice(i, i + 25).map((id) => getTransfer(c, id)))));
+  const market = await readMarket(c, referenceRate, maxSpreadBps);
+  return summarizeTransparency({ transfers, cashiers: Object.values(market.byAddress), referenceRate, maxSpreadBps, nextId });
+}
+
+// ---------- MX -> US (RemesaInversa) ----------
+// Someone in Mexico pays pesos by SPEI; someone in the US receives dollars by Zelle. Usernames, the Banxico reference
+// and the margin cap come from Remesa. Only when the config has the contract's address (cfg.inversa).
+
+const INVERSE_FIELDS = ['sender', 'recipient', 'cashierMX', 'cashierUS', 'amountMXN', 'usdtAmount', 'amountUSD', 'deadline', 'paidAt', 'createdAt', 'status', 'folio'];
+
+/// One MX -> US transfer, with dir: 'mx2us' so lists and tickets can tell it from a US -> MX one.
+export async function getInverseTransfer(c, id) {
+  const t = zip(INVERSE_FIELDS, await readInv(c, 'transfers', [id]));
+  return { id, dir: 'mx2us', ...t, statusName: STATUS[t.status] };
+}
+
+export const getInverseCashier = async (c, address) => zip(CASHIER_FIELDS, await readInv(c, 'cashiers', [address]));
+
+/// What sending amountMXN would give now: { mx, us, usdtAmount, amountUSD } (zero addresses when nobody can serve it).
+export async function quoteInverse(c, amountMXN) {
+  const [mx, us, usdtAmount, amountUSD] = await readInv(c, 'quote', [amountMXN]);
+  return { mx, us, usdtAmount, amountUSD };
+}
+
+/// Pure: the best cashier of each side as RemesaInversa picks it (MX: lowest price within reference + cap;
+/// US: highest rate within 1 - cap). rows: cashiers with { approved, kind, active, rate, maxAmount, collateral }.
+export function bestInverse(rows, referenceRate, maxSpreadBps) {
+  const maxMx = (referenceRate * (10_000n + BigInt(maxSpreadBps))) / 10_000n;
+  const minUs = (RATE_SCALE * (10_000n - BigInt(maxSpreadBps))) / 10_000n;
+  let mx = null;
+  let us = null;
+  for (const k of rows) {
+    if (!k.approved || !k.active || k.collateral < k.maxAmount) continue;
+    if (k.kind === 1 && k.rate <= maxMx && (!mx || k.rate < mx.rate)) mx = k;
+    if (k.kind === 0 && k.rate >= minUs && (!us || k.rate > us.rate)) us = k;
+  }
+  return { mx, us };
+}
+
+/// MXN that 1 USD (received by Zelle) costs with the best cashiers, scaled by RATE_SCALE; 0n if a side has none.
+export const inverseRate = (m) => (m?.mx && m?.us ? (m.mx.rate * RATE_SCALE) / m.us.rate : 0n);
+
+/// Everything the MX -> US screens need: the market, the person's simulated USD balance and their transfers.
+export async function readInverse(c, me, { referenceRate, maxSpreadBps }) {
+  const addrs = await readInv(c, 'cashierList');
+  const rows = await Promise.all(addrs.map(async (a) => ({ address: a, ...(await getInverseCashier(c, a)), approved: await readInv(c, 'approved', [a]) })));
+  const market = bestInverse(rows, referenceRate, maxSpreadBps);
+  const [usdBalance, ids] = me ? await Promise.all([readInv(c, 'usdBalance', [me]), readInv(c, 'movementsOf', [me])]) : [0n, []];
+  const mine = await Promise.all([...new Set(ids)].reverse().slice(0, 30).map((id) => getInverseTransfer(c, id)));
+  return { market, rate: inverseRate(market), usdBalance, transfers: mine };
+}
+
+/// Idempotent: approves and registers the demo cashiers in RemesaInversa and funds their collateral.
+export async function setupInverse(c, log = console.log) {
+  const ref = await read(c, 'referenceRate');
+  const plan = [
+    ['cajeroMX', 1, (ref * (10_000n + DEMO.inv.mxMarginBps)) / 10_000n, DEMO.inv.mxBankInfo],
+    ['cajeroUS', 0, DEMO.inv.usRate, DEMO.inv.usBankInfo],
+  ];
+  for (const [role, kind, rate, info] of plan) {
+    if (!(await readInv(c, 'approved', [c.addr[role]]))) {
+      log(`Inversa: aprobando ${role}…`);
+      await send(c, 'abuelita', 'inversa', 'approveCashier', [c.addr[role], true]);
+    }
+    const k = await getInverseCashier(c, c.addr[role]);
+    if (!k.registered) {
+      log(`Inversa: registrando ${role}…`);
+      await send(c, role, 'inversa', 'registerCashier', [kind, rate, DEMO.mx.maxAmount, info]);
+    }
+    const want = DEMO.mx.collateral;
+    if (k.collateral < want) {
+      const missing = want - k.collateral;
+      log(`Inversa: ${role} deposita ${formatUnits(missing, 18)} mUSD de garantía…`);
+      await send(c, role, 'usd', 'mint', [c.addr[role], missing]);
+      await send(c, role, 'usd', 'approve', [c.cfg.inversa, missing]);
+      await send(c, role, 'inversa', 'depositCollateral', [missing]);
+    }
+  }
+}
+
+/// The MX cashier's MX -> US price for a new reference: same margin over it as DEMO.inv (the price bot keeps it).
+export const inverseMxRate = (referenceRate, marginBps = DEMO.inv.mxMarginBps) => (referenceRate * (10_000n + BigInt(marginBps))) / 10_000n;
+
+/// The robot for MX -> US: our MX cashier confirms the SPEI, our US cashier pays the Zelle (both simulated).
+export async function inverseCashierTick(c, log = console.log, now) {
+  now ??= (await c.pub.getBlock()).timestamp;
+  const nextId = await readInv(c, 'nextId');
+  for (let id = nextId > 20n ? nextId - 19n : 1n; id <= nextId; id++) {
+    const t = await getInverseTransfer(c, id);
+    if (now > t.deadline) continue;
+    try {
+      if (t.statusName === 'Reserved' && t.cashierMX === c.addr.cajeroMX) {
+        log(`inversa #${id}: SPEI recibido, confirmando…`);
+        await send(c, 'cajeroMX', 'inversa', 'createTransfer', [id]);
+      } else if (t.statusName === 'Assigned' && t.cashierUS === c.addr.cajeroUS) {
+        const folio = makeZelleFolio();
+        log(`inversa #${id}: Zelle enviado, confirmación ${folio}…`);
+        await send(c, 'cajeroUS', 'inversa', 'markPaid', [id, folio]);
+      }
+    } catch (e) {
+      log(`inversa #${id}: ${errorText(e)}`);
+    }
+  }
+}
+
+/// Zelle-like confirmation number (simulated).
+export function makeZelleFolio() {
+  return 'ZSIM' + Array.from({ length: 10 }, () => '0123456789ABCDEFGHJKLMNPQRSTUVWXYZ'[Math.floor(Math.random() * 34)]).join('');
 }

@@ -5,7 +5,7 @@
 // series SF43718 = "Pesos por Dólar. FIX"; latest value at /series/SF43718/datos/oportuno; token in the "Bmx-Token"
 // header; response bmx.series[0].datos[0] = { fecha: "dd/MM/yyyy", dato: "17.2345" }, "N/E" when there is no value.
 // Limits: 80 queries per minute, 40,000 per day per token. The FIX is published once per business day (~12:00 CDMX).
-import { RATE_SCALE, Remesa, getCashier, send } from './chain.js';
+import { RATE_SCALE, Remesa, getCashier, getInverseCashier, inverseMxRate, send } from './chain.js';
 
 export const FIX_SERIES = 'SF43718';
 export const FIX_URL = `https://www.banxico.org.mx/SieAPIRest/service/v1/series/${FIX_SERIES}/datos/oportuno`;
@@ -88,6 +88,15 @@ export async function applyFix(c, fix, { dryRun = false, allowJump = false, log 
     } else {
       log(`${dryRun ? '[prueba] ' : ''}Cajero MX: ${fmt(mx.rate)} -> ${fmt(value)} MXN/USD (margen ${Number(plan.marginBps) / 100}%)`);
       if (!dryRun) await send(c, 'cajeroMX', 'remesa', 'setQuote', [value, mx.maxAmount]);
+    }
+  }
+  // MX -> US: the same MX cashier sells digital USD a fixed margin above the new reference (RemesaInversa).
+  if (c.cfg.inversa && plan.steps.some(([kind]) => kind === 'ref')) {
+    const inv = await getInverseCashier(c, c.addr.cajeroMX).catch(() => null);
+    if (inv?.registered) {
+      const rate = inverseMxRate(fix.rate);
+      log(`${dryRun ? '[prueba] ' : ''}Cajero MX (MX→US): ${fmt(inv.rate)} -> ${fmt(rate)} MXN/USD`);
+      if (!dryRun) await send(c, 'cajeroMX', 'inversa', 'setQuote', [rate, inv.maxAmount]);
     }
   }
   return { ...plan, currentRef, mxRate: mx.rate };
