@@ -44,3 +44,23 @@ test('marginBps measures how far the cashier rate is below Banxico', () => {
   assert.equal(marginBps(20_000_000n, 19_653_300n), 0); // better than the reference: no margin
   assert.equal(marginBps(19_000_000n, 0n), 0);
 });
+
+test('saving against a traditional remittance (5–7%) after the cashiers\' margin, never negative', async () => {
+  const { savingVsTraditional } = await import('../src/chain.js');
+  const usd = (v) => parseUnits(v, 18);
+  assert.deepEqual(savingVsTraditional(usd('100'), 149), [usd('3.51'), usd('5.51')]);
+  assert.deepEqual(savingVsTraditional(usd('100'), 0), [usd('5'), usd('7')]);
+  assert.deepEqual(savingVsTraditional(usd('100'), 600), [0n, usd('1')]);
+  assert.deepEqual(savingVsTraditional(usd('100'), 900), [0n, 0n]);
+});
+
+test('transfer timing: when the current step started and how elapsed time reads', async () => {
+  const { stepStartedAt, fmtElapsed, PAY_TTL_SECONDS } = await import('../src/chain.js');
+  assert.equal(stepStartedAt({ statusName: 'Reserved', createdAt: 1000n, deadline: 1900n }), 1000);
+  assert.equal(stepStartedAt({ statusName: 'Assigned', createdAt: 1000n, deadline: 2000n + BigInt(PAY_TTL_SECONDS) }), 2000);
+  assert.equal(stepStartedAt({ statusName: 'Paid', createdAt: 1000n, deadline: 0n }), null);
+  assert.equal(fmtElapsed(5), '0:05');
+  assert.equal(fmtElapsed(75), '1:15');
+  assert.equal(fmtElapsed(3725), '1:02:05');
+  assert.equal(fmtElapsed(-3), '0:00');
+});

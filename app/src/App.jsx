@@ -445,7 +445,8 @@ export default function App() {
     </div>
   );
 
-  const connectRole = (role) =>
+  /// Signs in (if needed) and opens `target`: the role's home by default, or the sign-up form for "Crear cuenta".
+  const connectRole = (role, target = HOST_PAGE[role]) =>
     run('Iniciando sesión con la Polkadot App', async () => {
       setInfo(null);
       if (!host.conns[role]) {
@@ -457,7 +458,7 @@ export default function App() {
         // Connected either way; a "no" to gas only gets a warning (it is asked again when a movement needs it).
         if (h.gas === 'Rejected') setToast(ERROR_ES.GasRejectedOnConnect);
       }
-      go(HOST_PAGE[role]);
+      go(target);
     });
 
   if (host && !active)
@@ -478,6 +479,7 @@ export default function App() {
           session={host.conns.abuelita ? getAddress(host.conns.abuelita.h.me.h160Address) : null}
           onPick={connectRole}
           onLogin={() => connectRole('abuelita')}
+          onCreate={() => connectRole('abuelita', `${HOST_PAGE.abuelita}/crear`)}
           onLogout={() => logout({ wipe: false })}
           onDemo={() => setHost(null)}
           onExit={() => setExitAsk(true)}
@@ -496,6 +498,11 @@ export default function App() {
     refresh,
     logout,
     inHost: !!host,
+    /// Good-news bar for a few seconds (e.g. "Tu cuenta está lista").
+    notify: (msg) => {
+      setInfo(msg);
+      setTimeout(() => setInfo(null), 5000);
+    },
     txUrl: (h) => (cfg.explorer ? `${cfg.explorer}/tx/${h}` : null),
   };
   const hostPage = active ? route : null;
@@ -641,6 +648,11 @@ export default function App() {
       {page === 'cajeroMX' && <main key={screenKey} className={mainCls}><CajeroMX ctx={ctx} /></main>}
       {page === 'recibido' && <main key={screenKey} className={mainCls}><Recibido ctx={ctx} /></main>}
       {page === 'perfil' && <main key={screenKey} className={mainCls}><Perfil ctx={ctx} roles={viewRoles} /></main>}
+      {page === 'crear' && (
+        <main key={screenKey} className={mainCls}>
+          <CrearCuenta ctx={ctx} link={link} go={go} />
+        </main>
+      )}
       {page === 'movimientos' && (
         <main key={screenKey} className={mainCls}>
           <Movimientos ctx={ctx} roles={viewRoles} ticketId={detail} path={sectionPath('movimientos')} />
@@ -826,7 +838,7 @@ const homeRate = (state) => ch.marketRate(state?.market);
 
 // Inside the Polkadot App, before connecting: a welcome screen. No addresses, tokens or gas on screen.
 /// Inside the Polkadot App: whether this device is signed in to Iris, with the way in or out.
-function SessionCard({ session, busy, ready, onLogin, onLogout }) {
+function SessionCard({ session, busy, ready, onLogin, onCreate, onLogout }) {
   if (session)
     return (
       <div className="session-card on">
@@ -843,22 +855,56 @@ function SessionCard({ session, busy, ready, onLogin, onLogout }) {
       </div>
     );
   return (
-    <div className="session-card">
-      <span className="session-icon">
-        <Icon name="user" size={20} />
+    <div className="session-card stacked">
+      <span className="session-head">
+        <span className="session-icon">
+          <Icon name="user" size={20} />
+        </span>
+        <span className="session-text">
+          <strong>Bienvenido a Iris</strong>
+          <small>Tu cuenta y tus llaves se quedan en tu Polkadot App: Iris nunca las ve.</small>
+        </span>
       </span>
-      <span className="session-text">
-        <strong>Inicia sesión con tu Polkadot App</strong>
-        <small>Tu cuenta y tus llaves se quedan en tu Polkadot App: Iris nunca las ve.</small>
+      <span className="session-actions">
+        <button type="button" className="primary" disabled={!!busy || !ready} onClick={onCreate}>
+          Crear cuenta
+        </button>
+        <button type="button" disabled={!!busy || !ready} onClick={onLogin}>
+          Iniciar sesión
+        </button>
       </span>
-      <button type="button" className="primary small-btn" disabled={!!busy || !ready} onClick={onLogin}>
-        Iniciar sesión
-      </button>
     </div>
   );
 }
 
-function HostHome({ state, busy, ready, session, onPick, onLogin, onLogout, onDemo, onExit, onOps }) {
+/// "Crear cuenta" from the start screen: the guided sign-up (user, profile, optional CLABE) for the person's one
+/// account. Someone who already has an account is told so and sent on, instead of signing up twice.
+function CrearCuenta({ ctx, link, go }) {
+  const { state } = ctx;
+  const p = state.profiles.nieta; // one account per person: "nieta" and "abuelita" are the same address here
+  const done = () => {
+    ctx.notify('¡Tu cuenta está lista! Ya puedes enviar y recibir dinero.');
+    go(link('inicio'));
+  };
+  if (p.username)
+    return (
+      <div className="screen">
+        <div className="result-hero">
+          <Avatar profile={p} size={64} />
+          <h2>Ya tienes una cuenta</h2>
+          <p className="muted">
+            Iniciaste sesión como <strong>@{p.username}</strong>. No necesitas crear otra.
+          </p>
+        </div>
+        <button type="button" className="primary big-btn" onClick={() => go(link('inicio'))}>
+          Ir a mi cuenta
+        </button>
+      </div>
+    );
+  return <Registro ctx={ctx} role="nieta" profile={p} hasClabe={state.hasBank} onDone={done} onCancel={() => go(link('inicio'))} />;
+}
+
+function HostHome({ state, busy, ready, session, onPick, onLogin, onCreate, onLogout, onDemo, onExit, onOps }) {
   const rate = homeRate(state);
   return (
     <main className="single slide-fwd">
@@ -874,7 +920,7 @@ function HostHome({ state, busy, ready, session, onPick, onLogin, onLogout, onDe
           )}
         </div>
         {!ready && <p className="bad">Falta la dirección del contrato en esta versión de la app.</p>}
-        {onLogin && <SessionCard session={session} busy={busy} ready={ready} onLogin={onLogin} onLogout={onLogout} />}
+        {onLogin && <SessionCard session={session} busy={busy} ready={ready} onLogin={onLogin} onCreate={onCreate} onLogout={onLogout} />}
         <button className="action-card" disabled={!!busy || !ready} onClick={() => onPick('abuelita')}>
           <span className="action-icon send">
             <Icon name="send" />
@@ -1546,6 +1592,7 @@ function Enviar({ ctx, link, step: routeStep, goStep }) {
   // What the cashier earns, shown next to the Banxico reference: the fee is $0, the margin is visible.
   const ref = state.referenceRate ?? 0n;
   const margin = ch.marginBps(effRate, ref);
+  const saving = amountWei && ref > 0n ? ch.savingVsTraditional(amountWei, margin) : [0n, 0n];
 
   // Never show a step whose inputs are missing (e.g. opened #enviar/revisar directly).
   let step = routeStep ?? localStep;
@@ -1753,7 +1800,7 @@ function Enviar({ ctx, link, step: routeStep, goStep }) {
                     <span>1 USD = {ch.fmtFx(ref)} MXN</span>
                   </div>
                   <div className="row">
-                    <span>Margen del cajero</span>
+                    <span>Margen de los cajeros</span>
                     <span>{ch.fmtPct(margin)} (ya incluido)</span>
                   </div>
                 </>
@@ -1778,9 +1825,18 @@ function Enviar({ ctx, link, step: routeStep, goStep }) {
               </div>
               <div className="row">
                 <span>Tiempo estimado</span>
-                <span>En minutos</span>
+                <span>Normalmente menos de 1 minuto</span>
               </div>
             </div>
+            {ref > 0n && saving[1] > 0n && (
+              <div className="saving">
+                <Icon name="bolt" size={18} />
+                <span>
+                  Ahorras aprox. <strong>{saving[0] === saving[1] ? ch.fmtUSD(saving[1]) : `${ch.fmtUSD(saving[0]).replace(' USD', '')} – ${ch.fmtUSD(saving[1])}`}</strong>{' '}
+                  frente a un envío tradicional, que cobra de {ch.TRADITIONAL_BPS[0] / 100}% a {ch.TRADITIONAL_BPS[1] / 100}%.
+                </span>
+              </div>
+            )}
             <div className="guarantee">
               <Icon name="shield" size={18} />
               <span>Al confirmar, tu tipo de cambio queda <strong>garantizado por 15 minutos</strong> y la garantía del cajero se aparta en el contrato.</span>
@@ -1967,6 +2023,8 @@ function EnvioEnCurso({ ctx, t, link, toProfile, onNew }) {
           </div>
         ))}
 
+      <TransferClock t={t} now={now} />
+
       <Tracker t={t} />
 
       <div className="card review">
@@ -1997,6 +2055,40 @@ function EnvioEnCurso({ ctx, t, link, toProfile, onNew }) {
         )}
       </div>
     </div>
+  );
+}
+
+/// How long the transfer has taken, live; once deposited, how long it took. If a cashier step goes past
+/// SLOW_AFTER_SECONDS (normally it takes seconds), says so plainly and what protects the money meanwhile.
+function TransferClock({ t, now }) {
+  const created = Number(t.createdAt);
+  if (!created) return null;
+  if (['Paid', 'Confirmed'].includes(t.statusName) && t.paidAt > 0n)
+    return (
+      <p className="clock done">
+        <Icon name="bolt" size={16} /> Llegó en <strong>{ch.fmtElapsed(Number(t.paidAt) - created)}</strong>
+      </p>
+    );
+  const started = ch.stepStartedAt(t);
+  if (started === null) return null;
+  const slow = now - started > ch.SLOW_AFTER_SECONDS;
+  const left = Number(t.deadline) - now;
+  return (
+    <>
+      <p className="clock">
+        <Loader /> En proceso · <strong className="mono">{ch.fmtElapsed(now - created)}</strong>
+      </p>
+      {slow && left > 0 && (
+        <div className="notice-soft with-icon" role="status">
+          <Icon name="alert" size={18} />
+          <span>
+            {t.statusName === 'Reserved'
+              ? 'La cajera está tardando más de lo normal en confirmar tu pago. Tu dinero está seguro: si no confirma a tiempo, la reserva se cancela sola y no se cobra nada.'
+              : 'El cajero en México está tardando más de lo normal en depositar. Tu dinero está seguro, apartado en el contrato: si no deposita a tiempo, el envío puede pasar a otro cajero.'}
+          </span>
+        </div>
+      )}
+    </>
   );
 }
 

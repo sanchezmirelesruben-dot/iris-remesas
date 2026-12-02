@@ -677,3 +677,16 @@ nav a.on { background: var(--accent); color: var(--accent-ink); }
 .notice-soft { display: flex; align-items: center; gap: 10px; padding: 12px 14px; border-radius: 14px; background: var(--accent-soft); color: var(--ink); font-size: 0.9rem; text-align: left; }
 .notice-soft > span { flex: 1; min-width: 0; }
 .notice-soft .small-btn { flex: none; }
+
+/* Transfer timing and savings */
+.clock { display: flex; align-items: center; justify-content: center; gap: 8px; margin: 0; color: var(--muted); font-size: 0.9rem; }
+.clock.done { color: var(--ok); }
+.saving { display: flex; align-items: flex-start; gap: 10px; padding: 12px 14px; border-radius: 14px; background: var(--ok-soft); color: var(--ink); font-size: 0.88rem; text-align: left; }
+.saving svg { color: var(--ok); flex: none; margin-top: 1px; }
+
+/* Start screen, signed out: welcome + "Crear cuenta" / "Iniciar sesión" side by side. */
+.session-card.stacked { flex-direction: column; align-items: stretch; gap: 14px; }
+.session-head { display: flex; align-items: center; gap: 12px; }
+.session-actions { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+.session-actions button { min-height: 46px; font-weight: 700; }
+@media (max-width: 340px) { .session-actions { grid-template-columns: 1fr; } }

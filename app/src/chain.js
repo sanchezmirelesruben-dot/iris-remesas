@@ -395,6 +395,37 @@ export const marginBps = (rate, ref) => (ref > 0n && rate > 0n && rate < ref ? N
 /// 104 -> "1.04%".
 export const fmtPct = (bps) => `${(bps / 100).toFixed(2)}%`;
 
+/// What a traditional remittance costs (Western Union and similar), in basis points: 5–7% of the amount.
+/// Approximate figures from the project document ("Remesa comunitaria US→MX sobre Polkadot", Economía), for comparison only.
+export const TRADITIONAL_BPS = [500, 700];
+
+/// Approximate saving against a traditional remittance, in USD wei: [low, high], never negative.
+/// totalBps is everything the user gives up here (the cashiers' margin; the fee is 0).
+export function savingVsTraditional(amountWei, totalBps) {
+  const save = (bps) => (bps > totalBps ? (amountWei * BigInt(bps - totalBps)) / 10_000n : 0n);
+  return [save(TRADITIONAL_BPS[0]), save(TRADITIONAL_BPS[1])];
+}
+
+// ---------- how long a transfer takes ----------
+export const PAY_TTL_SECONDS = 15 * 60; // Remesa.PAY_TTL: the MX cashier's time to deposit
+export const SLOW_AFTER_SECONDS = 90; // usually each step takes seconds; past this the screen says it is slow
+
+/// When the transfer's current step started (unix seconds): created for Reserved, assigned for Assigned.
+export function stepStartedAt(t) {
+  if (t.statusName === 'Reserved') return Number(t.createdAt);
+  if (t.statusName === 'Assigned') return Number(t.deadline) - PAY_TTL_SECONDS;
+  return null;
+}
+
+/// 75 -> "1:15", 3725 -> "1:02:05".
+export function fmtElapsed(seconds) {
+  const s = Math.max(0, Math.floor(seconds));
+  const h = Math.floor(s / 3600);
+  const m = Math.floor((s % 3600) / 60);
+  const ss = String(s % 60).padStart(2, '0');
+  return h ? `${h}:${String(m).padStart(2, '0')}:${ss}` : `${m}:${ss}`;
+}
+
 // ---------- the amount the sender types ----------
 export const MIN_SEND_USD = 1;
 const MAX_INT_DIGITS = 7; // up to $9,999,999: far above any cashier's max, so the "max per transfer" message still shows
