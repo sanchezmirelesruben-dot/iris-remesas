@@ -52,11 +52,14 @@ async function loadConfig() {
   return { mode: 'testnet', ...ch.TESTNET, usd: t.usd ?? '', remesa: t.remesa ?? '', keys: testnetKeys() };
 }
 
+const GENERIC_ERROR_ES = 'Algo falló con la conexión y no se completó. Revisa tus movimientos e inténtalo de nuevo.';
+
 const ERROR_ES = {
   UnknownKey: 'Esa clave no está registrada.',
   NoCashierAvailable: 'No hay cajero disponible con garantía suficiente.',
   TooManyReservations: 'Tienes demasiadas reservas abiertas. Espera a que caduquen.',
   TooLate: 'Se acabó el tiempo para este paso.',
+  TooManyAccounts: 'Ya tienes el máximo de cuentas en este dispositivo.',
   TooEarly: 'Todavía no se puede: falta tiempo.',
   NotAllowed: 'Esta cuenta no puede hacer este paso.',
   BadStatus: 'El envío ya cambió de estado.',
@@ -152,6 +155,17 @@ let homeRole = 'abuelita';
 // Polkadot App: which demo role each screen signs as, and back. "enviar/perfil" keeps the role of "enviar".
 const HOST_ROLE_OF = { enviar: 'abuelita', recibido: 'nieta' };
 const HOST_PAGE = { abuelita: 'enviar', nieta: 'recibido' };
+
+// Inside the Polkadot App: which of the person's Product accounts (derivation index) this device uses, and which ones it
+// has used. Only indices live here; usernames are read from the contract.
+const ACCOUNTS_KEY = 'iris.accounts';
+const MAX_ACCOUNTS = 10;
+function readAccounts() {
+  const a = LS.get(ACCOUNTS_KEY);
+  const list = Array.isArray(a?.list) ? a.list.filter((i) => Number.isInteger(i) && i >= 0 && i < MAX_ACCOUNTS) : [];
+  const current = Number.isInteger(a?.current) && a.current >= 0 && a.current < MAX_ACCOUNTS ? a.current : 0;
+  return { current, list: [...new Set([0, current, ...list])].sort((x, y) => x - y) };
+}
 
 // ---------- navigation history (back button and phone back gesture) ----------
 // Every history entry of this visit is tagged with its position (idx). Entry 0 is a guard placed before the first
@@ -377,7 +391,10 @@ export default function App() {
       return await fn();
     } catch (e) {
       const name = ch.errorText(e);
-      setToast(ERROR_ES[name] ?? name);
+      // Raw technical text (e.g. a Host or RPC message) is not shown to people: a plain message instead, details in
+      // the console for us.
+      if (!ERROR_ES[name]) console.error(label, e);
+      setToast(ERROR_ES[name] ?? (name.length > 80 || /[:{}[\]]/.test(name) ? GENERIC_ERROR_ES : name));
       // The Polkadot App link is gone (disconnected, signed out, permission expired): back to the entry screen,
       // where tapping an option connects again and asks only for what is missing.
       if (host && RECONNECT_CODES.has(name)) setHost({ conns: {} });
@@ -415,14 +432,10 @@ export default function App() {
   };
   const exitApp = async () => {
     setExitAsk(false);
-    const inside = !!host;
     disconnect();
-    // Inside the Polkadot App: ask it to take the user out of Iris (to its app search). A browser tab cannot be closed
-    // by a page it did not open, so there (or if the Host refuses) the goodbye screen stays.
-    if (inside) {
-      const m = await import('./host.js');
-      if (await m.leaveHost()) return nav.replace(start);
-    }
+    // No way to close the app from inside: a browser tab cannot be closed by a page it did not open, and the Polkadot
+    // App SDK has no "close" call. navigateTo("https://search.dot") was tried on 2026-12-02: the Host navigated, but
+    // that name does not exist on devnet ("Not Found"). So the goodbye screen stays.
     setExited(true);
     nav.leave();
   };
@@ -453,20 +466,73 @@ export default function App() {
     </div>
   );
 
+  // One account for sending and receiving: connected once, both sections use it without asking again.
+  const keepConn = (m, h) => {
+    const conn = { h, hostSend: m.hostSend };
+    setHost({ conns: { abuelita: conn, nieta: conn } });
+    // Connected either way; a "no" to gas only gets a warning (it is asked again when a movement needs it).
+    if (h.gas === 'Rejected') setToast(ERROR_ES.GasRejectedOnConnect);
+  };
   /// Signs in (if needed) and opens `target`: the role's home by default, or the sign-up form for "Crear cuenta".
   const connectRole = (role, target = HOST_PAGE[role]) =>
     run('Iniciando sesión con la Polkadot App', async () => {
       setInfo(null);
       if (!host.conns[role]) {
-        // One account for sending and receiving: connected once, both sections use it without asking again.
         const m = await import('./host.js');
-        const h = await m.connectHost(cfg.remesa);
-        const conn = { h, hostSend: m.hostSend };
-        setHost({ conns: { abuelita: conn, nieta: conn } });
-        // Connected either way; a "no" to gas only gets a warning (it is asked again when a movement needs it).
-        if (h.gas === 'Rejected') setToast(ERROR_ES.GasRejectedOnConnect);
+        keepConn(m, await m.connectHost(cfg.remesa, readAccounts().current));
       }
       go(target);
+    });
+  /// The accounts this device has used, with their @username (null: not signed up yet). Needs a connection.
+  const listAccounts = async () => {
+    const h = host?.conns.abuelita?.h;
+    if (!h) return [];
+    const m = await import('./host.js');
+    const base = ch.connect(cfg);
+    return Promise.all(
+      readAccounts().list.map(async (index) => {
+        const address = getAddress(await m.productAddress(h, index));
+        const p = await ch.getProfile(base, address).catch(() => null);
+        return { index, address, username: p?.username || null, profile: p, current: index === h.index };
+      }),
+    );
+  };
+  /// Moves this device to another of the person's accounts and opens `target`.
+  const switchAccount = (index, target = HOST_PAGE.abuelita) =>
+    run('Cambiando de cuenta', async () => {
+      setInfo(null);
+      const m = await import('./host.js');
+      const h = host.conns.abuelita?.h ?? (await m.connectHost(cfg.remesa, readAccounts().current));
+      const next = index === h.index ? h : await m.connectIndex(h, index);
+      const a = readAccounts();
+      LS.set(ACCOUNTS_KEY, { current: index, list: [...new Set([...a.list, index])] });
+      keepConn(m, next);
+      moveCache.clear();
+      go(target);
+    });
+  /// "Crear otra cuenta": the next account index with no profile yet. Indices found with a profile (e.g. the old
+  /// receiving account, index 1) are added to the list so the person can switch to them.
+  const addAccount = () =>
+    run('Preparando tu cuenta nueva', async () => {
+      setInfo(null);
+      const m = await import('./host.js');
+      const h = host.conns.abuelita?.h ?? (await m.connectHost(cfg.remesa, readAccounts().current));
+      const base = ch.connect(cfg);
+      const a = readAccounts();
+      const known = new Set(a.list);
+      let free = null;
+      for (let i = 0; i < MAX_ACCOUNTS && free === null; i++) {
+        if (known.has(i)) continue;
+        const p = await ch.getProfile(base, getAddress(await m.productAddress(h, i)));
+        if (p.username) known.add(i);
+        else free = i;
+      }
+      if (free === null) throw new Error('TooManyAccounts');
+      const next = await m.connectIndex(h, free);
+      LS.set(ACCOUNTS_KEY, { current: free, list: [...known, free] });
+      keepConn(m, next);
+      moveCache.clear();
+      go(`${HOST_PAGE.abuelita}/crear`);
     });
 
   if (host && !active)
@@ -488,6 +554,7 @@ export default function App() {
           onPick={connectRole}
           onLogin={() => connectRole('abuelita')}
           onCreate={() => connectRole('abuelita', `${HOST_PAGE.abuelita}/crear`)}
+          onAdd={addAccount}
           onLogout={() => logout({ wipe: false })}
           onDemo={() => setHost(null)}
           onExit={() => setExitAsk(true)}
@@ -506,6 +573,8 @@ export default function App() {
     refresh,
     logout,
     inHost: !!host,
+    // Inside the Polkadot App: more than one account per person (null in the browser demo).
+    accounts: host ? { list: listAccounts, add: addAccount, switchTo: switchAccount } : null,
     /// Good-news bar for a few seconds (e.g. "Tu cuenta está lista").
     notify: (msg) => {
       setInfo(msg);
@@ -846,10 +915,10 @@ const homeRate = (state) => ch.marketRate(state?.market);
 
 // Inside the Polkadot App, before connecting: a welcome screen. No addresses, tokens or gas on screen.
 /// Inside the Polkadot App: whether this device is signed in to Iris, with the way in or out.
-function SessionCard({ session, busy, ready, onLogin, onCreate, onLogout }) {
+function SessionCard({ session, busy, ready, onLogin, onCreate, onAdd, onLogout }) {
   if (session)
     return (
-      <div className="session-card on">
+      <div className="session-card on wrap">
         <span className="session-icon">
           <Icon name="shield" size={20} />
         </span>
@@ -860,6 +929,11 @@ function SessionCard({ session, busy, ready, onLogin, onCreate, onLogout }) {
         <button type="button" className="small-btn" disabled={!!busy} onClick={onLogout}>
           Cerrar sesión
         </button>
+        {onAdd && (
+          <button type="button" className="link add-account" disabled={!!busy || !ready} onClick={onAdd}>
+            + Agregar otra cuenta
+          </button>
+        )}
       </div>
     );
   return (
@@ -880,7 +954,60 @@ function SessionCard({ session, busy, ready, onLogin, onCreate, onLogout }) {
         <button type="button" disabled={!!busy || !ready} onClick={onLogin}>
           Iniciar sesión
         </button>
+        {onAdd && (
+          <button type="button" className="link add-account" disabled={!!busy || !ready} onClick={onAdd}>
+            + Agregar otra cuenta
+          </button>
+        )}
       </span>
+    </div>
+  );
+}
+
+/// Inside the Polkadot App: the person's accounts on this device (tap one to use it) and "Crear otra cuenta".
+function AccountSwitcher({ ctx, go, link }) {
+  const { accounts, busy } = ctx;
+  const [rows, setRows] = useState(null);
+  useEffect(() => {
+    let alive = true;
+    accounts
+      .list()
+      .then((r) => alive && setRows(r))
+      .catch(() => alive && setRows([]));
+    return () => {
+      alive = false;
+    };
+  }, [accounts]);
+  const others = (rows ?? []).filter((r) => !r.current);
+  return (
+    <div className="card account-switcher">
+      <h3>Tus cuentas</h3>
+      {rows === null && <Skeleton rows={2} />}
+      {rows && (
+        <ul className="contact-list">
+          {rows.map((r) => (
+            <li key={r.index}>
+              <Avatar profile={r.profile?.username ? r.profile : { name: '?' }} size={40} />
+              <span className="move-main">
+                <strong className="move-title">{r.username ? `@${r.username}` : 'Cuenta sin registrar'}</strong>
+                <small className="muted mono">{short(r.address)}</small>
+              </span>
+              {r.current ? (
+                <span className="st Confirmed">En uso</span>
+              ) : (
+                <button type="button" className="small-btn" disabled={!!busy} onClick={() => accounts.switchTo(r.index, r.username ? HOST_PAGE.abuelita : `${HOST_PAGE.abuelita}/crear`)}>
+                  Usar
+                </button>
+              )}
+            </li>
+          ))}
+        </ul>
+      )}
+      {rows && others.length === 0 && <small className="muted">Solo tienes esta cuenta en este dispositivo.</small>}
+      <button type="button" className="with-icon center-content" disabled={!!busy} onClick={accounts.add}>
+        + Crear otra cuenta
+      </button>
+      <small className="muted">Cada cuenta tiene su propio @usuario, historial y cuenta bancaria. Todas quedan en tu Polkadot App.</small>
     </div>
   );
 }
@@ -901,18 +1028,19 @@ function CrearCuenta({ ctx, link, go }) {
           <Avatar profile={p} size={64} />
           <h2>Ya tienes una cuenta</h2>
           <p className="muted">
-            Iniciaste sesión como <strong>@{p.username}</strong>. No necesitas crear otra.
+            Iniciaste sesión como <strong>@{p.username}</strong>.{ctx.accounts ? ' Puedes seguir con ella o crear otra.' : ' No necesitas crear otra.'}
           </p>
         </div>
         <button type="button" className="primary big-btn" onClick={() => go(link('inicio'))}>
           Ir a mi cuenta
         </button>
+        {ctx.accounts && <AccountSwitcher ctx={ctx} go={go} link={link} />}
       </div>
     );
   return <Registro ctx={ctx} role="nieta" profile={p} hasClabe={state.hasBank} onDone={done} onCancel={() => go(link('inicio'))} />;
 }
 
-function HostHome({ state, busy, ready, session, onPick, onLogin, onCreate, onLogout, onDemo, onExit, onOps }) {
+function HostHome({ state, busy, ready, session, onPick, onLogin, onCreate, onAdd, onLogout, onDemo, onExit, onOps }) {
   const rate = homeRate(state);
   return (
     <main className="single slide-fwd">
@@ -928,7 +1056,7 @@ function HostHome({ state, busy, ready, session, onPick, onLogin, onCreate, onLo
           )}
         </div>
         {!ready && <p className="bad">Falta la dirección del contrato en esta versión de la app.</p>}
-        {onLogin && <SessionCard session={session} busy={busy} ready={ready} onLogin={onLogin} onCreate={onCreate} onLogout={onLogout} />}
+        {onLogin && <SessionCard session={session} busy={busy} ready={ready} onLogin={onLogin} onCreate={onCreate} onAdd={onAdd} onLogout={onLogout} />}
         <button className="action-card" disabled={!!busy || !ready} onClick={() => onPick('abuelita')}>
           <span className="action-icon send">
             <Icon name="send" />
@@ -2489,6 +2617,8 @@ function Ticket({ ctx, id, me }) {
   const [error, setError] = useState(null);
   const [qr, setQr] = useState(null);
   const [copied, setCopied] = useState(false);
+  const [saving, setSaving] = useState(false);
+  const [preview, setPreview] = useState(null); // receipt image shown big when the device cannot save it directly
   const live = state.transfers.find((x) => x.id === id)?.status;
   useEffect(() => {
     let alive = true;
@@ -2538,6 +2668,25 @@ function Ticket({ ctx, id, me }) {
       setTimeout(() => setCopied(false), 1500);
     } catch {}
   };
+  const saveReceipt = async () => {
+    if (saving) return;
+    setSaving(true);
+    try {
+      const blob = await drawReceipt(t, name, proof && (ctx.txUrl(proof) ?? proof));
+      const how = await deliverReceipt(blob, `iris-comprobante-${t.id}.png`, ctx.inHost);
+      if (how === 'preview') setPreview(URL.createObjectURL(blob));
+      else if (how === 'downloaded') ctx.notify('Comprobante guardado en tus descargas.');
+    } catch (e) {
+      console.error('receipt', e);
+      ctx.notify('No se pudo crear el comprobante. Inténtalo de nuevo.');
+    } finally {
+      setSaving(false);
+    }
+  };
+  const closePreview = () => {
+    URL.revokeObjectURL(preview);
+    setPreview(null);
+  };
 
   return (
     <div className="screen ticket">
@@ -2581,12 +2730,52 @@ function Ticket({ ctx, id, me }) {
 
       {qr && <img className="qr" src={qr} alt="Código QR del comprobante en el explorador de bloques" />}
       <div className="actions">
-        <button type="button" className="primary with-icon center-content" onClick={() => downloadReceipt(t, name, proof && (ctx.txUrl(proof) ?? proof))}>
-          <Icon name="download" size={18} /> Descargar comprobante
+        <button type="button" className="primary with-icon center-content" disabled={saving} onClick={saveReceipt}>
+          <Icon name="download" size={18} /> {saving ? 'Preparando…' : 'Descargar comprobante'}
         </button>
         <button type="button" onClick={share}>
           {copied ? 'Copiado' : navigator.share ? 'Compartir' : 'Copiar texto'}
         </button>
+      </div>
+      {preview && <ReceiptPreview src={preview} fileName={`iris-comprobante-${t.id}.png`} onClose={closePreview} />}
+    </div>
+  );
+}
+
+/// Last way to keep the receipt when the device offers neither the share sheet nor downloads (some in-app browsers):
+/// the image, big, to keep with a long press, plus one more try to download it.
+function ReceiptPreview({ src, fileName, onClose }) {
+  useEffect(() => {
+    const onKey = (e) => e.key === 'Escape' && onClose();
+    addEventListener('keydown', onKey);
+    return () => removeEventListener('keydown', onKey);
+  }, [onClose]);
+  return (
+    <div className="sheet-backdrop" onClick={onClose}>
+      <div className="sheet receipt-sheet" role="dialog" aria-modal="true" aria-labelledby="receipt-title" onClick={(e) => e.stopPropagation()}>
+        <span className="sheet-handle" aria-hidden="true" />
+        <h2 id="receipt-title">Tu comprobante</h2>
+        <p className="muted">Mantén presionada la imagen y elige «Guardar imagen» o «Descargar imagen».</p>
+        <img className="receipt-img" src={src} alt="Comprobante de envío de Iris" />
+        <div className="sheet-actions">
+          <button
+            type="button"
+            className="primary with-icon center-content"
+            onClick={() => {
+              const a = document.createElement('a');
+              a.href = src;
+              a.download = fileName;
+              document.body.appendChild(a);
+              a.click();
+              a.remove();
+            }}
+          >
+            <Icon name="download" size={18} /> Descargar
+          </button>
+          <button type="button" onClick={onClose}>
+            Listo
+          </button>
+        </div>
       </div>
     </div>
   );
@@ -2693,9 +2882,6 @@ function Contactos({ ctx, role, link }) {
   const { c } = ctx;
   const me = c.addr[role];
   const book = useContacts(me);
-  const [hidden, toggleHidden] = useHideBalance();
-  const seen = new Set(LS.get(seenKey(me)) ?? []);
-  const unread = list ? notificationsFor(list, me, (a) => a).filter((n) => !seen.has(notifSig(n))).length : 0;
   const [adding, setAdding] = useState(false);
   const [query, setQuery] = useState('');
   const [confirmDel, setConfirmDel] = useState(null);
@@ -2758,11 +2944,41 @@ function Contactos({ ctx, role, link }) {
 
 // ---------- trust: downloadable receipt, notifications, help ----------
 
-/// Draws the ticket as a PNG receipt (logo, amount, people, folio, QR) and downloads it.
-/// Inside the Polkadot App, whether downloads are allowed is POR VERIFICAR; there the "share" button still works.
-async function downloadReceipt(t, name, proofUrl) {
+/// Hands the receipt to the device, by the first way that works:
+/// 1. the phone's share sheet with the file ("Guardar en Archivos", Galería, Drive, WhatsApp…), on phones and in the
+///    Polkadot App, where a plain download is often ignored;
+/// 2. a normal download (computers);
+/// 3. 'preview': the caller shows the image so it can be kept with a long press.
+/// The Host SDK 0.39 has no "save file" call (checked in @parity/product-sdk-host's types, 2026-12-02), so inside the
+/// Polkadot App which of 1 or 3 happens depends on the phone: POR VERIFICAR on Android and iPhone.
+async function deliverReceipt(blob, fileName, inHost) {
+  const file = new File([blob], fileName, { type: 'image/png' });
+  const touch = matchMedia('(pointer: coarse)').matches;
+  if ((inHost || touch) && navigator.canShare?.({ files: [file] })) {
+    try {
+      await navigator.share({ files: [file], title: 'Comprobante Iris' });
+      return 'shared';
+    } catch (e) {
+      if (e?.name === 'AbortError') return 'cancelled'; // the person closed the sheet
+    }
+  }
+  if (inHost) return 'preview'; // a download from inside the Polkadot App may silently do nothing
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = fileName;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 4000);
+  return 'downloaded';
+}
+
+/// Draws the ticket as a PNG receipt (logo, amount, people, folio, QR).
+async function drawReceipt(t, name, proofUrl) {
+  const proofHash = t.steps?.at(-1)?.txHash;
   const W = 720;
-  const H = 1120;
+  const H = 1260;
   const cv = document.createElement('canvas');
   cv.width = W;
   cv.height = H;
@@ -2809,8 +3025,10 @@ async function downloadReceipt(t, name, proofUrl) {
     ['Monto enviado', ch.fmtUSD(t.amountUSD)],
     ['Tipo de cambio', rate ? `1 USD = ${ch.fmtFx(rate)} MXN` : '—'],
     ['Comisión', '$0.00'],
-    ['Folio SPEI', t.folio || '—'],
-    ['Fecha', t.createdAt ? new Date(Number(t.createdAt) * 1000).toLocaleString('es-MX') : '—'],
+    ['Folio SPEI (simulado)', t.folio || '—'],
+    ['Creado', t.createdAt ? new Date(Number(t.createdAt) * 1000).toLocaleString('es-MX') : '—'],
+    ['Pagado', t.paidAt > 0n ? new Date(Number(t.paidAt) * 1000).toLocaleString('es-MX') : '—'],
+    ['Transacción', proofHash ? `${proofHash.slice(0, 10)}…${proofHash.slice(-8)}` : '—'],
   ];
   let y = 400;
   g.strokeStyle = '#27272A';
@@ -2853,14 +3071,8 @@ async function downloadReceipt(t, name, proofUrl) {
   g.fillText('Comisión 0% · Reglas públicas en un contrato inteligente', 72, H - 72);
 
   const blob = await new Promise((res) => cv.toBlob(res, 'image/png'));
-  const url = URL.createObjectURL(blob);
-  const a = document.createElement('a');
-  a.href = url;
-  a.download = `iris-comprobante-${t.id}.png`;
-  document.body.appendChild(a);
-  a.click();
-  a.remove();
-  setTimeout(() => URL.revokeObjectURL(url), 2000);
+  if (!blob) throw new Error('ReceiptDrawFailed');
+  return blob;
 }
 
 /// Notifications derived from the account's own movements (no server: the blockchain is the source).
@@ -3099,7 +3311,10 @@ function Registro({ ctx, role, profile, needClabe, hasClabe, onDone, onCancel, o
     };
   }, [c, role, username, problem]);
 
-  const showClabe = needClabe || !hasClabe;
+  // The bank step is always there, so the account can be changed later too. With one already saved it is optional:
+  // left empty, setProfile keeps the current one (empty bankRef = no change).
+  const showClabe = true;
+  const current = hasClabe ? myClabe(ctx, role) : '';
   const steps = ['Usuario', 'Perfil', ...(showClabe ? ['Cuenta bancaria'] : [])];
   const last = step === steps.length - 1;
 
@@ -3141,9 +3356,22 @@ function Registro({ ctx, role, profile, needClabe, hasClabe, onDone, onCancel, o
     const tx = await run(editing ? 'Guardando tu perfil' : 'Creando tu cuenta', () =>
       (async () => {
         const ref = clabeOk ? await ch.sealClabe(clabe, await ch.bankKey(c)) : '';
-        const photoId = picked ? await savePhoto(c, role, picked) : avatarCid.trim();
+        // A photo that cannot be uploaded right now must not block the rest: the profile is saved with the photo it
+        // already had, and the person is told to try the photo again later.
+        let photoId = avatarCid.trim();
+        let photoFailed = false;
+        if (picked) {
+          try {
+            photoId = await savePhoto(c, role, picked);
+          } catch (e) {
+            if (ch.errorText(e) === 'SignRejected') throw e;
+            photoFailed = true;
+            photoId = profile?.avatarCid ?? '';
+          }
+        }
         const hash = await ch.send(c, role, 'remesa', 'setProfile', [username, name.trim(), description.trim(), photoId, ref]);
         if (clabeOk) LS.set(myClabeKey(c.addr[role]), clabe);
+        if (photoFailed) ctx.notify('Guardamos tus datos, pero la foto no se pudo subir ahora. Cámbiala más tarde desde tu perfil.');
         return hash;
       })(),
     );
@@ -3256,7 +3484,16 @@ function Registro({ ctx, role, profile, needClabe, hasClabe, onDone, onCancel, o
         <>
           <h2>¿Dónde recibes tu dinero?</h2>
           <p className="muted">
-            {needClabe ? 'Tu CLABE o tu tarjeta de débito. Las encuentras en la app de tu banco.' : 'Opcional: solo si también quieres recibir dinero. Puedes agregarla después.'}
+            {hasClabe ? (
+              <>
+                Ya recibes en <strong>{current ? maskClabe(current) : 'tu cuenta registrada (cifrada)'}</strong>. Escribe otra solo si quieres cambiarla; si lo
+                dejas vacío, se conserva.
+              </>
+            ) : needClabe ? (
+              'Tu CLABE o tu tarjeta de débito. Las encuentras en la app de tu banco.'
+            ) : (
+              'Opcional: solo si también quieres recibir dinero. Puedes agregarla después.'
+            )}
           </p>
           <div className="chips" role="tablist" aria-label="Tipo de cuenta">
             {[
@@ -3335,7 +3572,8 @@ function Perfil({ ctx, roles }) {
   const p = state.profiles[role];
   const address = c.addr[role];
   const clabe = myClabe(ctx, role);
-  const hasBank = role === 'nieta' ? state.hasBank : !!clabe;
+  // In the Polkadot App both roles are the same account, so the on-chain answer applies to either.
+  const hasBank = role === 'nieta' || c.addr[role] === c.addr.nieta ? state.hasBank : !!clabe;
 
   const picker = roles.length > 1 && (
     <div className="chips scroll" role="tablist" aria-label="Cuenta">

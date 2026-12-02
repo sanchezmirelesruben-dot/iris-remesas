@@ -4,7 +4,7 @@
 // Browser only.
 import { createChainClient } from '@parity/product-sdk/chain';
 import { createContract, createContractRuntimeFromClient } from '@parity/product-sdk/contracts';
-import { getAccountsProvider, getPreimageManager, getTruApi, isInsideContainer, navigateTo, requestResourceAllocation } from '@parity/product-sdk/host';
+import { getAccountsProvider, getPreimageManager, getTruApi, isInsideContainer, requestResourceAllocation } from '@parity/product-sdk/host';
 import { SignerManager } from '@parity/product-sdk/wallet';
 import { devnet_asset_hub } from '@parity/product-sdk-descriptors/devnet-asset-hub';
 import { Remesa } from './chain.js';
@@ -38,22 +38,6 @@ export function productIdFromHost(hostname) {
 const withTimeout = (p, ms, fallback) => Promise.race([p, new Promise((r) => setTimeout(() => r(fallback), ms))]);
 
 export const inHost = () => withTimeout(isInsideContainer().catch(() => false), 3000, false);
-
-/// Where "Salir de la app" sends the user inside the Polkadot App: its app search. The SDK has no "close the
-/// product" call; navigateTo with a .dot link opens another app/route inside the container (product-sdk-host 0.39
-/// typings, navigateTo, whose own example is "https://search.dot"). POR VERIFICAR on a phone.
-export const EXIT_URL = 'https://search.dot';
-
-/// Leaves Iris inside the Polkadot App. true if the Host took the navigation; false to fall back to the goodbye screen.
-export async function leaveHost() {
-  try {
-    const r = await withTimeout(navigateTo(EXIT_URL), 3000, null);
-    return !!r?.ok;
-  } catch {
-    return false;
-  }
-}
-
 /// The app's .dot name as the Host knows it (getProductContext); if the Host does not answer in time, read it from
 /// the URL. Every Product account is derived from this name.
 async function productIdNow() {
@@ -121,16 +105,42 @@ async function askGas(h) {
 
 /// Connects the person's Product account and asks for gas. Like the workshop, the account stays connected whatever the
 /// gas answer is: h.gas tells the screen whether to warn, and a movement that fails for lack of gas asks again.
-export async function connectHost(remesa) {
+export async function connectHost(remesa, index = PRODUCT_INDEX) {
   const productId = await productIdNow();
   if (!productId) throw new Error(`No reconozco el dominio ${location.hostname}`);
-  const h = { remesa, productId, index: PRODUCT_INDEX, txExtVersion: PIPELINE_PGAS, gas: null };
+  const h = { remesa, productId, index, txExtVersion: PIPELINE_PGAS, gas: null };
   try {
     const client = await createChainClient({ chains: { assetHub: devnet_asset_hub } });
     h.runtime = createContractRuntimeFromClient(client.raw.assetHub, devnet_asset_hub, { at: 'best' });
     await linkAccount(h);
     await askGas(h);
     return h;
+  } catch (e) {
+    throw asHostError(e, 'connect');
+  }
+}
+
+// ---------- more than one account ----------
+// The Host gives this app one Product account per derivation index (0, 1, 2…), all under the same person. Index 0 is
+// the usual one; "Crear otra cuenta" uses the next index that has no profile yet.
+
+/// The address (lowercase h160) of the Product account at `index`, without switching to it (no prompt).
+export async function productAddress(h, index) {
+  const account = await h.manager.getProductAccount(h.productId, index);
+  if (!account.ok) throw asHostError(account.error, 'connect');
+  return account.value.h160Address;
+}
+
+/// A connection to the account at `index` that reuses h's link with the Host and chain client. Asks for that account's
+/// gas, like the first connection.
+export async function connectIndex(h, index) {
+  try {
+    const account = await h.manager.getProductAccount(h.productId, index);
+    if (!account.ok) throw account.error;
+    const next = { remesa: h.remesa, productId: h.productId, runtime: h.runtime, manager: h.manager, index, me: account.value, txExtVersion: PIPELINE_PGAS, gas: null };
+    await bindContract(next);
+    await askGas(next);
+    return next;
   } catch (e) {
     throw asHostError(e, 'connect');
   }
@@ -174,6 +184,26 @@ export function hostSend(h, functionName, args) {
 // the Host. Not yet tried on a phone: POR VERIFICAR in the Polkadot App.
 let bulletinAsked = false;
 
+// Seen on a phone (2026-12-02): "preimage submit failed: … failed to get metadata for block … subscription dropped".
+// The Host's link to the chain dropped for a moment; the same upload works a few seconds later. A "no" from the user or
+// an expired allowance is not retried.
+const BULLETIN_RETRY_DELAYS_MS = [1_500, 4_000];
+const isTransientBulletin = (e) => !hostErrorCode(e, 'sign') || hostErrorCode(e, 'sign') === 'HostTimeout';
+
+async function submitWithRetry(pm, bytes) {
+  for (let i = 0; ; i++) {
+    try {
+      return await pm.submit(bytes);
+    } catch (e) {
+      if (i >= BULLETIN_RETRY_DELAYS_MS.length || !isTransientBulletin(e)) {
+        // A dropped link that never came back: a short code the screens explain, not the raw Host text.
+        throw isTransientBulletin(e) ? new Error('BulletinUnavailable', { cause: e }) : e;
+      }
+      await new Promise((r) => setTimeout(r, BULLETIN_RETRY_DELAYS_MS[i]));
+    }
+  }
+}
+
 /// Uploads bytes to Bulletin through the Host and returns the preimage key ("0x…").
 export async function bulletinUpload(bytes) {
   try {
@@ -186,7 +216,7 @@ export async function bulletinUpload(bytes) {
     }
     const pm = await getPreimageManager();
     if (!pm) throw new Error('BulletinUnavailable');
-    return await pm.submit(bytes);
+    return await submitWithRetry(pm, bytes);
   } catch (e) {
     const code = hostErrorCode(e, 'sign');
     if (code === 'AllowanceExpired') bulletinAsked = false; // ask for a fresh allowance next time
