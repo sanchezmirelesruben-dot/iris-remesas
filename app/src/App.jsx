@@ -5,6 +5,7 @@ import { getAddress, zeroAddress as ZERO } from 'viem';
 import { generatePrivateKey } from 'viem/accounts';
 import * as ch from './chain.js';
 import * as photo from './photo.js';
+import * as receipt from './receipt.js';
 import { RECONNECT_CODES } from './permissions.js';
 import { THEMES, applyTheme, saveTheme, savedTheme } from './theme.js';
 
@@ -2672,9 +2673,10 @@ function Ticket({ ctx, id, me }) {
     if (saving) return;
     setSaving(true);
     try {
-      const blob = await drawReceipt(t, name, proof && (ctx.txUrl(proof) ?? proof));
+      const data = receiptOf(t, name, proof && (ctx.txUrl(proof) ?? proof));
+      const blob = await receipt.drawReceiptPng(data, `${import.meta.env.BASE_URL}iris-mark.png`);
       const how = await deliverReceipt(blob, `iris-comprobante-${t.id}.png`, ctx.inHost);
-      if (how === 'preview') setPreview(URL.createObjectURL(blob));
+      if (how === 'preview') setPreview({ url: URL.createObjectURL(blob), data });
       else if (how === 'downloaded') ctx.notify('Comprobante guardado en tus descargas.');
     } catch (e) {
       console.error('receipt', e);
@@ -2684,7 +2686,7 @@ function Ticket({ ctx, id, me }) {
     }
   };
   const closePreview = () => {
-    URL.revokeObjectURL(preview);
+    URL.revokeObjectURL(preview.url);
     setPreview(null);
   };
 
@@ -2737,40 +2739,60 @@ function Ticket({ ctx, id, me }) {
           {copied ? 'Copiado' : navigator.share ? 'Compartir' : 'Copiar texto'}
         </button>
       </div>
-      {preview && <ReceiptPreview src={preview} fileName={`iris-comprobante-${t.id}.png`} onClose={closePreview} />}
+      {preview && <ReceiptPreview ctx={ctx} src={preview.url} data={preview.data} fileName={`iris-comprobante-${t.id}.png`} onClose={closePreview} />}
     </div>
   );
 }
 
-/// Last way to keep the receipt when the device offers neither the share sheet nor downloads (some in-app browsers):
-/// the image, big, to keep with a long press, plus one more try to download it.
-function ReceiptPreview({ src, fileName, onClose }) {
+// The receipt page (app/recibo.html, published on GitHub Pages from the gh-pages branch). Inside the Polkadot App a
+// download does nothing, so "Descargar" opens this page in the phone's browser, which can download.
+// The receipt travels after "#": browsers never send that part to the server, so GitHub only serves the page.
+const RECEIPT_PAGE = 'https://sanchezmirelesruben-dot.github.io/iris-remesas/recibo.html';
+
+/// The receipt, big. In the Polkadot App, "Descargar" asks permission to open the phone's browser (the Host shows its
+/// own prompt) and opens the receipt page there, which downloads the image. A long press on the image also works on
+/// some phones.
+function ReceiptPreview({ ctx, src, data, fileName, onClose }) {
+  const [opening, setOpening] = useState(false);
+  const [note, setNote] = useState(null);
   useEffect(() => {
     const onKey = (e) => e.key === 'Escape' && onClose();
     addEventListener('keydown', onKey);
     return () => removeEventListener('keydown', onKey);
   }, [onClose]);
+  const download = async () => {
+    if (!ctx.inHost) return receipt.downloadBlob(await (await fetch(src)).blob(), fileName);
+    setOpening(true);
+    setNote(null);
+    try {
+      const m = await import('./host.js');
+      const r = await m.openExternal(`${RECEIPT_PAGE}#r=${receipt.encodeReceipt(data)}`);
+      setNote(
+        r === 'opened'
+          ? 'Se abrió tu navegador con el comprobante: ahí se descarga. Luego vuelve a la Polkadot App.'
+          : r === 'denied'
+            ? 'Sin ese permiso no podemos abrir tu navegador. Toca «Descargar» otra vez y elige «Permitir».'
+            : 'La Polkadot App no pudo abrir tu navegador. Mantén presionada la imagen para guardarla.',
+      );
+    } finally {
+      setOpening(false);
+    }
+  };
   return (
     <div className="sheet-backdrop" onClick={onClose}>
       <div className="sheet receipt-sheet" role="dialog" aria-modal="true" aria-labelledby="receipt-title" onClick={(e) => e.stopPropagation()}>
         <span className="sheet-handle" aria-hidden="true" />
         <h2 id="receipt-title">Tu comprobante</h2>
-        <p className="muted">Mantén presionada la imagen y elige «Guardar imagen» o «Descargar imagen».</p>
+        <p className="muted">
+          {ctx.inHost
+            ? 'Toca «Descargar»: la Polkadot App te pedirá permiso para abrir tu navegador, y ahí se guarda en tu teléfono.'
+            : 'Toca «Descargar» para guardarlo.'}
+        </p>
         <img className="receipt-img" src={src} alt="Comprobante de envío de Iris" />
+        {note && <p className="notice-soft">{note}</p>}
         <div className="sheet-actions">
-          <button
-            type="button"
-            className="primary with-icon center-content"
-            onClick={() => {
-              const a = document.createElement('a');
-              a.href = src;
-              a.download = fileName;
-              document.body.appendChild(a);
-              a.click();
-              a.remove();
-            }}
-          >
-            <Icon name="download" size={18} /> Descargar
+          <button type="button" className="primary with-icon center-content" disabled={opening} onClick={download}>
+            <Icon name="download" size={18} /> {opening ? 'Abriendo tu navegador…' : 'Descargar'}
           </button>
           <button type="button" onClick={onClose}>
             Listo
@@ -2948,9 +2970,8 @@ function Contactos({ ctx, role, link }) {
 /// 1. the phone's share sheet with the file ("Guardar en Archivos", Galería, Drive, WhatsApp…), on phones and in the
 ///    Polkadot App, where a plain download is often ignored;
 /// 2. a normal download (computers);
-/// 3. 'preview': the caller shows the image so it can be kept with a long press.
-/// The Host SDK 0.39 has no "save file" call (checked in @parity/product-sdk-host's types, 2026-12-02), so inside the
-/// Polkadot App which of 1 or 3 happens depends on the phone: POR VERIFICAR on Android and iPhone.
+/// 3. 'preview': the caller shows the image; its "Descargar" opens the receipt page in the phone's browser.
+/// The Host SDK 0.39 has no "save file" call (checked in @parity/product-sdk-host's types, 2026-12-02).
 async function deliverReceipt(blob, fileName, inHost) {
   const file = new File([blob], fileName, { type: 'image/png' });
   const touch = matchMedia('(pointer: coarse)').matches;
@@ -2962,117 +2983,34 @@ async function deliverReceipt(blob, fileName, inHost) {
       if (e?.name === 'AbortError') return 'cancelled'; // the person closed the sheet
     }
   }
-  if (inHost) return 'preview'; // a download from inside the Polkadot App may silently do nothing
-  const url = URL.createObjectURL(blob);
-  const a = document.createElement('a');
-  a.href = url;
-  a.download = fileName;
-  document.body.appendChild(a);
-  a.click();
-  a.remove();
-  setTimeout(() => URL.revokeObjectURL(url), 4000);
+  if (inHost) return 'preview'; // a download from inside the Polkadot App does nothing (seen on Android, 2026-12-02)
+  receipt.downloadBlob(blob, fileName);
   return 'downloaded';
 }
 
-/// Draws the ticket as a PNG receipt (logo, amount, people, folio, QR).
-async function drawReceipt(t, name, proofUrl) {
+/// The ticket as plain receipt data (receipt.js draws it, here and on the receipt page).
+function receiptOf(t, name, proofUrl) {
   const proofHash = t.steps?.at(-1)?.txHash;
-  const W = 720;
-  const H = 1260;
-  const cv = document.createElement('canvas');
-  cv.width = W;
-  cv.height = H;
-  const g = cv.getContext('2d');
-  const font = (w, px) => `${w} ${px}px Inter, system-ui, sans-serif`;
-  g.fillStyle = '#0F0F10';
-  g.fillRect(0, 0, W, H);
-  g.fillStyle = '#1A1A1C';
-  g.beginPath();
-  g.roundRect(32, 32, W - 64, H - 64, 32);
-  g.fill();
-
-  const logo = await new Promise((res) => {
-    const img = new Image();
-    img.onload = () => res(img);
-    img.onerror = () => res(null);
-    img.src = `${import.meta.env.BASE_URL}iris-mark.png`;
-  });
-  if (logo) g.drawImage(logo, 72, 72, 64, 64);
-  g.fillStyle = '#FFFFFF';
-  g.font = font(800, 34);
-  g.fillText('Iris', 152, 114);
-  g.fillStyle = '#A1A1AA';
-  g.font = font(600, 20);
-  g.fillText('Comprobante de envío', 152, 140);
-  g.textAlign = 'right';
-  g.fillText(`#${t.id}`, W - 72, 114);
-  g.textAlign = 'left';
-
-  g.fillStyle = '#A1A1AA';
-  g.font = font(600, 22);
-  g.fillText(`${name(t.recipient)} recibe`, 72, 220);
-  g.fillStyle = '#4ADE80';
-  g.font = font(800, 64);
-  g.fillText(t.amountMXN ? ch.fmtMXN(t.amountMXN) : ch.fmtUSD(t.amountUSD), 72, 292);
-  g.fillStyle = '#FFFFFF';
-  g.font = font(700, 22);
-  g.fillText(STATUS_ES[t.statusName] ?? t.statusName, 72, 336);
-
   const rate = t.amountMXN && t.amountUSD ? (t.amountMXN * ch.RATE_SCALE) / t.amountUSD : 0n;
-  const rows = [
-    ['Envía', name(t.sender)],
-    ['Recibe', name(t.recipient)],
-    ['Monto enviado', ch.fmtUSD(t.amountUSD)],
-    ['Tipo de cambio', rate ? `1 USD = ${ch.fmtFx(rate)} MXN` : '—'],
-    ['Comisión', '$0.00'],
-    ['Folio SPEI (simulado)', t.folio || '—'],
-    ['Creado', t.createdAt ? new Date(Number(t.createdAt) * 1000).toLocaleString('es-MX') : '—'],
-    ['Pagado', t.paidAt > 0n ? new Date(Number(t.paidAt) * 1000).toLocaleString('es-MX') : '—'],
-    ['Transacción', proofHash ? `${proofHash.slice(0, 10)}…${proofHash.slice(-8)}` : '—'],
-  ];
-  let y = 400;
-  g.strokeStyle = '#27272A';
-  g.lineWidth = 2;
-  for (const [k, v] of rows) {
-    g.beginPath();
-    g.moveTo(72, y - 34);
-    g.lineTo(W - 72, y - 34);
-    g.stroke();
-    g.fillStyle = '#A1A1AA';
-    g.font = font(500, 22);
-    g.fillText(k, 72, y);
-    g.fillStyle = '#FFFFFF';
-    g.font = font(600, 22);
-    g.textAlign = 'right';
-    g.fillText(String(v), W - 72, y);
-    g.textAlign = 'left';
-    y += 58;
-  }
-
-  if (proofUrl) {
-    const qr = await QRCode.toDataURL(proofUrl, { margin: 1, width: 200 });
-    const img = await new Promise((res) => {
-      const i = new Image();
-      i.onload = () => res(i);
-      i.src = qr;
-    });
-    g.fillStyle = '#FFFFFF';
-    g.beginPath();
-    g.roundRect(72, y, 176, 176, 16);
-    g.fill();
-    g.drawImage(img, 80, y + 8, 160, 160);
-    g.fillStyle = '#A1A1AA';
-    g.font = font(500, 20);
-    g.fillText('Escanéalo para ver el registro', 272, y + 70);
-    g.fillText('público en la blockchain.', 272, y + 98);
-  }
-  g.fillStyle = '#63636B';
-  g.font = font(500, 18);
-  g.fillText('Comisión 0% · Reglas públicas en un contrato inteligente', 72, H - 72);
-
-  const blob = await new Promise((res) => cv.toBlob(res, 'image/png'));
-  if (!blob) throw new Error('ReceiptDrawFailed');
-  return blob;
+  const when = (s) => (s > 0n ? new Date(Number(s) * 1000).toLocaleString('es-MX') : '—');
+  return {
+    id: String(t.id),
+    headline: `${name(t.recipient)} recibe`,
+    amount: t.amountMXN ? ch.fmtMXN(t.amountMXN) : ch.fmtUSD(t.amountUSD),
+    status: STATUS_ES[t.statusName] ?? t.statusName,
+    rows: [
+      ['Envía', name(t.sender)],
+      ['Recibe', name(t.recipient)],
+      ['Monto enviado', ch.fmtUSD(t.amountUSD)],
+      ['Tipo de cambio', rate ? `1 USD = ${ch.fmtFx(rate)} MXN` : '—'],
+      ['Comisión', '$0.00'],
+      ['Folio SPEI (simulado)', t.folio || '—'],
+      ['Creado', when(t.createdAt ?? 0n)],
+      ['Pagado', when(t.paidAt ?? 0n)],
+      ['Transacción', proofHash ? `${proofHash.slice(0, 10)}…${proofHash.slice(-8)}` : '—'],
+    ],
+    qr: proofUrl ? receipt.packQr(QRCode.create(proofUrl, { errorCorrectionLevel: 'M' }).modules) : null,
+  };
 }
 
 /// Notifications derived from the account's own movements (no server: the blockchain is the source).

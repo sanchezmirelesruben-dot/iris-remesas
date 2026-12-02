@@ -25,6 +25,8 @@ export default defineConfig({
   // Relative paths: the bundle is served from a Bulletin CID, not from a domain root.
   base: './',
   plugins: [react(), onlyDevnetDescriptor()],
+  // Two pages: the app, and recibo.html (the receipt page published on GitHub Pages, see src/recibo.js).
+  build: { rolldownOptions: { input: { main: 'index.html', recibo: 'recibo.html' } } },
   // Build stamp, so we can tell which CID the Host is actually showing.
   define: { __BUILD__: JSON.stringify(new Date().toISOString().slice(0, 16).replace('T', ' ')) },
 });

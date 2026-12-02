@@ -4,7 +4,15 @@
 // Browser only.
 import { createChainClient } from '@parity/product-sdk/chain';
 import { createContract, createContractRuntimeFromClient } from '@parity/product-sdk/contracts';
-import { getAccountsProvider, getPreimageManager, getTruApi, isInsideContainer, requestResourceAllocation } from '@parity/product-sdk/host';
+import {
+  getAccountsProvider,
+  getPreimageManager,
+  getTruApi,
+  isInsideContainer,
+  navigateTo,
+  requestDevicePermission,
+  requestResourceAllocation,
+} from '@parity/product-sdk/host';
 import { SignerManager } from '@parity/product-sdk/wallet';
 import { devnet_asset_hub } from '@parity/product-sdk-descriptors/devnet-asset-hub';
 import { Remesa } from './chain.js';
@@ -117,6 +125,25 @@ export async function connectHost(remesa, index = PRODUCT_INDEX) {
     return h;
   } catch (e) {
     throw asHostError(e, 'connect');
+  }
+}
+
+// ---------- opening a web page outside the app ----------
+// Product SDK 0.39 navigateTo: "an `https://` URL opens externally" (the phone's browser). The Host asks the person
+// first (device permission "OpenUrl"); a "no" comes back as NavigateToErr::PermissionDenied.
+
+/// Opens `url` in the phone's browser. Returns 'opened', 'denied' (the person said no) or 'failed'.
+export async function openExternal(url) {
+  try {
+    const asked = await withTimeout(requestDevicePermission('OpenUrl'), ALLOWANCE_MS, null);
+    if (asked?.ok && asked.value === false) return 'denied';
+  } catch {} // an older Host without this permission: navigateTo still asks on its own
+  try {
+    const r = await withTimeout(navigateTo(url), ALLOWANCE_MS, null);
+    if (r?.ok) return 'opened';
+    return /PermissionDenied/i.test(JSON.stringify(r?.error ?? '') + String(r?.error?.message ?? '')) ? 'denied' : 'failed';
+  } catch {
+    return 'failed';
   }
 }
 
