@@ -187,6 +187,33 @@ export async function openClabe(blob, bankPriv) {
   }
 }
 
+/// The best cashier of each kind as the contract would pick it (approved, active, highest rate within the allowed
+/// band), read from the contract itself. Users' screens use this, so they work on any device: a phone does not hold
+/// the demo cashier keys, and c.addr.cajeroUS / cajeroMX there are empty accounts.
+/// Returns { us, mx }, each a cashier (with its address) or null when there is none.
+export async function readMarket(c, referenceRate, maxSpreadBps) {
+  const addrs = await read(c, 'cashierList');
+  const rows = await Promise.all(addrs.map(async (a) => ({ address: a, ...(await getCashier(c, a)), approved: await read(c, 'approved', [a]) })));
+  const best = (kind) => {
+    const ref = kind === 0 ? RATE_SCALE : referenceRate;
+    const minRate = (ref * (10_000n - maxSpreadBps)) / 10_000n;
+    let out = null;
+    for (const k of rows) {
+      if (k.kind !== kind || !k.approved || !k.active || k.rate < minRate || k.collateral < k.maxAmount) continue;
+      if (!out || k.rate > out.rate) out = k;
+    }
+    return out;
+  };
+  return { us: best(0), mx: best(1), byAddress: Object.fromEntries(rows.map((k) => [k.address, k])) };
+}
+
+/// Today's rate for users: MXN that 1 USD buys through the best cashiers (0n if a side has none).
+export const marketRate = (market) => (market?.us && market?.mx ? (market.us.rate * market.mx.rate) / RATE_SCALE : 0n);
+
+/// Largest amount one transfer can carry with the best cashiers (0n if a side has none).
+export const marketMax = (market) =>
+  market?.us && market?.mx ? (market.us.maxAmount < market.mx.maxAmount ? market.us.maxAmount : market.mx.maxAmount) : 0n;
+
 /// Everything the three screens need, in one poll.
 export async function readState(c, { lastN = 10 } = {}) {
   const [referenceRate, maxSpreadBps, nextId, mxnBalance, bankRef, us, mx, block] = await Promise.all([
@@ -201,14 +228,16 @@ export async function readState(c, { lastN = 10 } = {}) {
   ]);
   const ids = [];
   for (let i = nextId; i > 0n && ids.length < lastN; i--) ids.push(i);
-  const [transfers, profileList] = await Promise.all([
+  const [transfers, profileList, market] = await Promise.all([
     Promise.all(ids.map((id) => getTransfer(c, id))),
     Promise.all(ROLES.map((r) => getProfile(c, c.addr[r]))),
+    readMarket(c, referenceRate, maxSpreadBps),
   ]);
   const profiles = Object.fromEntries(ROLES.map((r, i) => [r, profileList[i]]));
   // hasBank: the recipient registered bank data. clabe: readable only on a device with the cashier key.
   const clabe = (await openClabe(bankRef, c.cfg.keys?.bank)) ?? '';
-  return { referenceRate, maxSpreadBps, nextId, mxnBalance, hasBank: !!bankRef, bankRef, clabe, us, mx, transfers, profiles, now: block.timestamp };
+  // us / mx: the demo cashiers of this device (cashier screens). market: the cashiers users are served by.
+  return { referenceRate, maxSpreadBps, nextId, mxnBalance, hasBank: !!bankRef, bankRef, clabe, us, mx, market, transfers, profiles, now: block.timestamp };
 }
 
 export async function readBalances(c) {

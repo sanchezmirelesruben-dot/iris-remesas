@@ -38,3 +38,15 @@ test('setCashierMax raises the max per transfer, topping up collateral when it f
   }
   assert.ok((await quote(c, usd('3000'))).amountMXN > 0n);
 });
+
+test('a device without the cashier keys (a phone) still sees today\'s rate and max from the contract', async () => {
+  const { generatePrivateKey } = await import('viem/accounts');
+  const { readState, marketRate, marketMax } = await import('../src/chain.js');
+  const phone = connect({ ...c.cfg, keys: { ...c.cfg.keys, cajeroUS: generatePrivateKey(), cajeroMX: generatePrivateKey() } });
+  const s = await readState(phone);
+  assert.equal(s.us.rate, 0n); // its "demo cashiers" are empty accounts…
+  const real = await readState(c);
+  assert.equal(marketRate(s.market), (real.us.rate * real.mx.rate) / 1_000_000n); // …but the market is the real one
+  assert.ok(marketMax(s.market) > 0n);
+  assert.equal(s.market.byAddress[c.addr.cajeroUS].bankInfo, real.us.bankInfo);
+});

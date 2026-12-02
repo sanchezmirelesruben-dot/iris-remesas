@@ -68,7 +68,7 @@ const ERROR_ES = {
   InvalidKey: 'Los datos bancarios cifrados no son válidos.',
   NoBankKey: 'El operador aún no publica la llave de cifrado. Abre ⚙ → Preparar la demo.',
   BulletinNotAllowed: 'La Polkadot App no dio permiso para guardar tu foto. Puedes intentarlo de nuevo o seguir sin foto.',
-  BulletinUnavailable: 'No se pudo conectar con Bulletin para guardar tu foto.',
+  BulletinUnavailable: 'No se pudo guardar tu foto en este momento. Inténtalo de nuevo o sigue sin foto.',
   PhotoUnreadable: 'No se pudo leer esa imagen. Prueba con otra foto (JPG o PNG).',
   // Polkadot App permissions (permissions.js)
   HostConnectRejected: 'No aceptaste conectar tu cuenta. Iris la necesita para enviar o recibir; no ve tus llaves ni tu saldo. Toca de nuevo para reintentar.',
@@ -159,6 +159,17 @@ const HOST_PAGE = { abuelita: 'enviar', nieta: 'recibido' };
 const NAV_KEY = 'iris.nav';
 let navDir = 'fwd';
 const navTag = (idx, extra) => ({ iris: 1, idx, ...extra });
+// Scroll position of each history entry, so "back" returns to the same spot of the previous screen.
+const scrollAt = new Map();
+let restoreScroll = null; // y to restore after the screen we go back to renders; null = go to the top
+
+/// After a screen change: back -> the saved position, forward -> the top. Two frames, so the screen (and a list
+/// shown from the cache) has its height before we scroll.
+function applyScroll() {
+  const y = restoreScroll ?? 0;
+  restoreScroll = null;
+  requestAnimationFrame(() => requestAnimationFrame(() => scrollTo({ top: y, behavior: 'instant' })));
+}
 
 function useAppHistory(setRoute, onBackAtStart) {
   const pos = useRef(1);
@@ -173,6 +184,7 @@ function useAppHistory(setRoute, onBackAtStart) {
         sessionStorage.setItem(NAV_KEY, String(pos.current));
       } catch {}
     };
+    if ('scrollRestoration' in history) history.scrollRestoration = 'manual'; // we restore it ourselves, after render
     if (history.state?.iris && !history.state.guard) {
       pos.current = history.state.idx; // reload: keep the position we had
     } else {
@@ -183,19 +195,28 @@ function useAppHistory(setRoute, onBackAtStart) {
     }
     saveIdx();
 
+    // Leaving the current entry: remember where the user was on it.
+    const leaving = () => scrollAt.set(pos.current, scrollY);
     const sync = () => {
       const st = history.state;
+      // A hash change fires popstate AND hashchange. The second one finds the entry already handled (same idx):
+      // reacting again used to flip a "back" into a "forward" slide.
+      if (st?.iris && !st.guard && st.idx === pos.current) return setRoute(here());
       if (st?.iris && st.guard) {
         // Backed out of the first screen: return to it and offer to exit.
         history.pushState(navTag(1), '', `#${first.current}`);
         pos.current = 1;
         onStart.current();
       } else if (st?.iris) {
+        leaving();
         navDir = st.idx < pos.current ? 'back' : 'fwd';
+        restoreScroll = scrollAt.get(st.idx) ?? null;
         pos.current = st.idx; // back/forward inside the app
         if (pos.current === 1) first.current = here();
       } else {
+        leaving();
         navDir = 'fwd';
+        restoreScroll = null;
         pos.current += 1; // new screen opened by a link
         history.replaceState(navTag(pos.current), '');
       }
@@ -212,8 +233,10 @@ function useAppHistory(setRoute, onBackAtStart) {
 
   return {
     canGoBack: () => pos.current > 1,
-    /// Show another screen in place of the current one (no new history entry).
-    replace: (r) => {
+    /// Show another screen in place of the current one (no new history entry). dir 'back' slides it in from the left.
+    replace: (r, dir = 'fwd') => {
+      navDir = dir;
+      restoreScroll = null;
       history.replaceState(navTag(pos.current), '', `#${r}`);
       if (pos.current === 1) first.current = r;
       setRoute(r);
@@ -275,10 +298,12 @@ export default function App() {
   const [exitAsk, setExitAsk] = useState(false);
   const [exited, setExited] = useState(false);
   const nav = useAppHistory(setRoute, () => setExitAsk(true));
+  useEffect(applyScroll, [route]);
   const [state, setState] = useState(null);
   const [readError, setReadError] = useState(null);
   const [busy, setBusy] = useState(null);
   const [toast, setToast] = useState(null);
+  const [info, setInfo] = useState(null); // good news bar, e.g. "Cerraste sesión"
   const [tick, setTick] = useState(0);
   const [clock, setClock] = useState(Date.now() / 1000);
   const offset = useRef(-Infinity);
@@ -377,13 +402,31 @@ export default function App() {
     if (nav.canGoBack()) return history.back();
     const atStart = host ? !active : route === '' || route === 'bienvenida';
     if (atStart) return setExitAsk(true);
-    nav.replace(start);
+    nav.replace(start, 'back');
+  };
+  // Ends the link with the Polkadot App on this device: the next entry connects again.
+  const disconnect = () => {
+    if (!host) return;
+    try {
+      Object.values(host.conns)[0]?.h.manager?.destroy?.();
+    } catch {}
+    setHost({ conns: {} });
   };
   const exitApp = () => {
     setExitAsk(false);
     setExited(true);
-    if (host) setHost({ conns: {} }); // forget this session's Polkadot App connections
+    disconnect();
     nav.leave();
+  };
+  /// "Cerrar sesión": disconnects and goes back to the start screen. wipe also deletes what this device keeps for
+  /// that account (contacts, the copy of the CLABE, seen notices). Nothing on the blockchain changes.
+  const logout = ({ wipe, address }) => {
+    if (wipe && address) forgetDevice(address);
+    disconnect();
+    setToast(null);
+    setInfo(wipe ? 'Cerraste sesión y borramos tus datos de este dispositivo.' : 'Cerraste sesión. Tus datos siguen protegidos.');
+    setTimeout(() => setInfo(null), 5000);
+    nav.replace(start);
   };
   const reenter = () => {
     setExited(false);
@@ -396,8 +439,15 @@ export default function App() {
     </>
   );
 
+  const infoBar = info && (
+    <div className="bar info with-icon" role="status" onClick={() => setInfo(null)}>
+      <Icon name="shield" size={18} /> {info}
+    </div>
+  );
+
   const connectRole = (role) =>
-    run('Conectando con la Polkadot App', async () => {
+    run('Iniciando sesión con la Polkadot App', async () => {
+      setInfo(null);
       if (!host.conns[role]) {
         // One account for sending and receiving: connected once, both sections use it without asking again.
         const m = await import('./host.js');
@@ -418,9 +468,20 @@ export default function App() {
             <Icon name="alert" size={18} /> {toast}
           </div>
         )}
+        {infoBar}
         {busy && <BusyOverlay title={busy} hint="Acepta los permisos que te pida la Polkadot App." />}
         {exitLayer}
-        <HostHome state={state} busy={busy} ready={ready} onPick={connectRole} onDemo={() => setHost(null)} onExit={() => setExitAsk(true)} />
+        <HostHome
+          state={state}
+          busy={busy}
+          ready={ready}
+          session={host.conns.abuelita ? getAddress(host.conns.abuelita.h.me.h160Address) : null}
+          onPick={connectRole}
+          onLogin={() => connectRole('abuelita')}
+          onLogout={() => logout({ wipe: false })}
+          onDemo={() => setHost(null)}
+          onExit={() => setExitAsk(true)}
+        />
       </div>
     );
 
@@ -433,6 +494,8 @@ export default function App() {
     run,
     now,
     refresh,
+    logout,
+    inHost: !!host,
     txUrl: (h) => (cfg.explorer ? `${cfg.explorer}/tx/${h}` : null),
   };
   const hostPage = active ? route : null;
@@ -441,6 +504,7 @@ export default function App() {
     return (
       <div className="app">
         {exitLayer}
+        {infoBar}
         <HostHome
           state={state}
           busy={busy}
@@ -493,6 +557,9 @@ export default function App() {
   const viewRoles = hostPage ? [hostRole] : ch.ROLES;
   const homeRoles = hostPage ? [hostRole] : ['abuelita', 'nieta'];
   const mainCls = `single slide-${navDir}`;
+  // A new key remounts <main>, so its slide plays on every screen change (list -> ticket too). The send form keeps
+  // one key across its steps: they animate inside it and must not lose what was typed.
+  const screenKey = page === 'enviar' ? navKey : route;
 
   return (
     <div className={`app${tabs.length ? ' has-tabs' : ''}`}>
@@ -526,6 +593,7 @@ export default function App() {
           <Icon name="alert" size={18} /> {toast}
         </div>
       )}
+      {infoBar}
       {readError && ready && <NetworkError cfg={cfg} error={readError} />}
 
       {page === 'demo' && (
@@ -545,41 +613,41 @@ export default function App() {
         </main>
       )}
       {page === 'inicio' && (
-        <main className={mainCls}>
+        <main key={screenKey} className={mainCls}>
           <Inicio ctx={ctx} roles={homeRoles} link={link} start={start} onExit={() => setExitAsk(true)} />
         </main>
       )}
       {page === 'enviar' && (
-        <main className={mainCls}>
+        <main key={screenKey} className={mainCls}>
           <Enviar ctx={ctx} link={link} step={detail} goStep={(st) => go(st === 'monto' ? link('enviar') : `${link('enviar')}/${st}`)} />
         </main>
       )}
       {page === 'avisos' && (
-        <main className={mainCls}>
+        <main key={screenKey} className={mainCls}>
           <Avisos ctx={ctx} role={hostPage ? hostRole : homeRole} link={link} />
         </main>
       )}
       {page === 'ayuda' && (
-        <main className={mainCls}>
+        <main key={screenKey} className={mainCls}>
           <AyudaPage ctx={ctx} />
         </main>
       )}
       {page === 'contactos' && (
-        <main className={mainCls}>
+        <main key={screenKey} className={mainCls}>
           <Contactos ctx={ctx} role={hostPage ? hostRole : 'abuelita'} link={link} />
         </main>
       )}
-      {page === 'cajeroUS' && <main className={mainCls}><CajeroUS ctx={ctx} /></main>}
-      {page === 'cajeroMX' && <main className={mainCls}><CajeroMX ctx={ctx} /></main>}
-      {page === 'recibido' && <main className={mainCls}><Recibido ctx={ctx} /></main>}
-      {page === 'perfil' && <main className={mainCls}><Perfil ctx={ctx} roles={viewRoles} /></main>}
+      {page === 'cajeroUS' && <main key={screenKey} className={mainCls}><CajeroUS ctx={ctx} /></main>}
+      {page === 'cajeroMX' && <main key={screenKey} className={mainCls}><CajeroMX ctx={ctx} /></main>}
+      {page === 'recibido' && <main key={screenKey} className={mainCls}><Recibido ctx={ctx} /></main>}
+      {page === 'perfil' && <main key={screenKey} className={mainCls}><Perfil ctx={ctx} roles={viewRoles} /></main>}
       {page === 'movimientos' && (
-        <main className={mainCls}>
+        <main key={screenKey} className={mainCls}>
           <Movimientos ctx={ctx} roles={viewRoles} ticketId={detail} path={sectionPath('movimientos')} />
         </main>
       )}
       {page === 'preparar' && (
-        <main className={mainCls}>
+        <main key={screenKey} className={mainCls}>
           <Preparar ctx={ctx} setCfg={setCfg} />
         </main>
       )}
@@ -753,10 +821,44 @@ function OpsMenu({ current, onExit }) {
 }
 
 // Best MXN per USD right now with the demo cashiers (US rate × MX rate), for the home screens.
-const homeRate = (state) => (state?.us && state?.mx ? (state.us.rate * state.mx.rate) / ch.RATE_SCALE : 0n);
+// From the cashiers the contract serves users with (not this device's demo cashiers, which a phone does not have).
+const homeRate = (state) => ch.marketRate(state?.market);
 
 // Inside the Polkadot App, before connecting: a welcome screen. No addresses, tokens or gas on screen.
-function HostHome({ state, busy, ready, onPick, onDemo, onExit, onOps }) {
+/// Inside the Polkadot App: whether this device is signed in to Iris, with the way in or out.
+function SessionCard({ session, busy, ready, onLogin, onLogout }) {
+  if (session)
+    return (
+      <div className="session-card on">
+        <span className="session-icon">
+          <Icon name="shield" size={20} />
+        </span>
+        <span className="session-text">
+          <strong>Sesión iniciada</strong>
+          <small className="mono">{short(session)}</small>
+        </span>
+        <button type="button" className="small-btn" disabled={!!busy} onClick={onLogout}>
+          Cerrar sesión
+        </button>
+      </div>
+    );
+  return (
+    <div className="session-card">
+      <span className="session-icon">
+        <Icon name="user" size={20} />
+      </span>
+      <span className="session-text">
+        <strong>Inicia sesión con tu Polkadot App</strong>
+        <small>Tu cuenta y tus llaves se quedan en tu Polkadot App: Iris nunca las ve.</small>
+      </span>
+      <button type="button" className="primary small-btn" disabled={!!busy || !ready} onClick={onLogin}>
+        Iniciar sesión
+      </button>
+    </div>
+  );
+}
+
+function HostHome({ state, busy, ready, session, onPick, onLogin, onLogout, onDemo, onExit, onOps }) {
   const rate = homeRate(state);
   return (
     <main className="single slide-fwd">
@@ -772,6 +874,7 @@ function HostHome({ state, busy, ready, onPick, onDemo, onExit, onOps }) {
           )}
         </div>
         {!ready && <p className="bad">Falta la dirección del contrato en esta versión de la app.</p>}
+        {onLogin && <SessionCard session={session} busy={busy} ready={ready} onLogin={onLogin} onLogout={onLogout} />}
         <button className="action-card" disabled={!!busy || !ready} onClick={() => onPick('abuelita')}>
           <span className="action-icon send">
             <Icon name="send" />
@@ -823,7 +926,7 @@ function Permisos() {
     ['user', 'Conectar tu cuenta', 'Para saber a quién enviar y a quién pagar. Iris nunca ve tus llaves.'],
     ['bolt', 'Permiso de gas', 'Para que la red procese tus movimientos sin que pagues nada. Si dices que no, te lo volvemos a pedir al mover dinero.'],
     ['shield', 'Firmar cada movimiento', 'Tú apruebas cada envío en tu teléfono. Si cancelas, no se mueve nada.'],
-    ['eye', 'Guardar tu foto (opcional)', 'Solo si eliges una foto de perfil: se guarda en Bulletin.'],
+    ['eye', 'Guardar tu foto (opcional)', 'Solo si eliges una foto de perfil: la Polkadot App la guarda por ti.'],
   ];
   return (
     <details className="help permisos">
@@ -869,20 +972,11 @@ function TrustRow() {
 function Inicio({ ctx, roles, link, start, onExit }) {
   const { c, state } = ctx;
   const [role, setRole] = useState(roles.includes(homeRole) ? homeRole : roles[0]);
-  const [list, setList] = useState(null);
   const me = c.addr[role];
   const profile = state.profiles[role];
   const sender = role === 'abuelita';
   const changes = `${state.nextId}:${state.transfers.map((t) => t.status).join('')}`;
-  useEffect(() => {
-    let alive = true;
-    ch.getMovements(c, me, { limit: 20 })
-      .then((l) => alive && setList(l))
-      .catch(() => alive && setList([]));
-    return () => {
-      alive = false;
-    };
-  }, [c, me, changes]);
+  const list = useMovements(c, me, 20, changes);
   const rows = list ?? [];
   const name = useNames(c, rows.flatMap((t) => [t.sender, t.recipient]));
   const rate = homeRate(state);
@@ -924,7 +1018,7 @@ function Inicio({ ctx, roles, link, start, onExit }) {
       {roles.length > 1 && (
         <div className="chips" role="tablist" aria-label="Ver como">
           {roles.map((r) => (
-            <button key={r} role="tab" aria-selected={r === role} className={r === role ? 'on' : ''} onClick={() => ((homeRole = r), setRole(r), setList(null))}>
+            <button key={r} role="tab" aria-selected={r === role} className={r === role ? 'on' : ''} onClick={() => ((homeRole = r), setRole(r))}>
               {HOME_ROLE_ES[r]}
             </button>
           ))}
@@ -1327,6 +1421,29 @@ function useCountUp(target, ms = 450) {
   return v;
 }
 
+// Last movements read per account, so going back to a screen shows its list at once (no skeleton flash) while the
+// fresh copy loads underneath.
+const moveCache = new Map();
+
+/// Movement history of `me` (newest first), refreshed whenever `changes` changes. null only the first time.
+function useMovements(c, me, limit, changes) {
+  const key = `${me}:${limit ?? 'all'}`;
+  const [got, setGot] = useState(() => ({ key, list: moveCache.get(key) ?? null }));
+  useEffect(() => {
+    let alive = true;
+    ch.getMovements(c, me, limit ? { limit } : undefined)
+      .then((l) => {
+        moveCache.set(key, l);
+        if (alive) setGot({ key, list: l });
+      })
+      .catch(() => alive && setGot((g) => ({ key, list: g.key === key && g.list ? g.list : [] })));
+    return () => {
+      alive = false;
+    };
+  }, [c, me, key, limit, changes]);
+  return got.key === key ? got.list : (moveCache.get(key) ?? null);
+}
+
 /// Light haptic tap (Android browsers; iPhone browsers ignore it).
 const haptic = (pattern = 12) => {
   try {
@@ -1424,7 +1541,7 @@ function Enviar({ ctx, link, step: routeStep, goStep }) {
   const keyOk = !!owner && owner !== ZERO && owner !== c.addr.abuelita;
   const noCashier = !!q && (q.us === ZERO || q.mx === ZERO);
   const amountOk = !!amountWei && !!q && !noCashier;
-  const maxNow = state.us.active && state.mx.active ? (state.us.maxAmount < state.mx.maxAmount ? state.us.maxAmount : state.mx.maxAmount) : 0n;
+  const maxNow = ch.marketMax(state.market);
   const effRate = q?.amountMXN && amountWei ? (q.amountMXN * ch.RATE_SCALE) / amountWei : 0n;
   // What the cashier earns, shown next to the Banxico reference: the fee is $0, the margin is visible.
   const ref = state.referenceRate ?? 0n;
@@ -1761,7 +1878,8 @@ function QrScanner({ onResult, onClose }) {
 function EnvioEnCurso({ ctx, t, link, toProfile, onNew }) {
   const { c, busy, run, now } = ctx;
   const left = Number(t.deadline) - now;
-  const us = ctx.state.us;
+  // The US cashier of this transfer, read from the contract (a phone has no demo cashier keys).
+  const us = ctx.state.market?.byAddress?.[t.cashierUS] ?? ctx.state.us;
   // Recipient's profile from the transfer itself, so the name is right even after a reload.
   const [rp, setRp] = useState(toProfile);
   useEffect(() => {
@@ -1805,7 +1923,7 @@ function EnvioEnCurso({ ctx, t, link, toProfile, onNew }) {
   const done = ['Paid', 'Confirmed'].includes(t.statusName);
   // The contract fixes amountMXN when the MX cashier is assigned; until then show the estimate at the best MX rate.
   const estimated = !t.amountMXN;
-  const mxn = t.amountMXN || (t.usdtAmount * ctx.state.mx.rate) / ch.RATE_SCALE;
+  const mxn = t.amountMXN || (t.usdtAmount * (ctx.state.market?.mx?.rate ?? 0n)) / ch.RATE_SCALE;
 
   return (
     <div className="screen send-flow">
@@ -2188,20 +2306,11 @@ function MoveItem({ t, me, name, href }) {
 function Movimientos({ ctx, roles, ticketId, path }) {
   const { c, state } = ctx;
   const [role, setRole] = useState(() => firstRole(roles));
-  const [list, setList] = useState(null);
   const [filter, setFilter] = useState('all');
   const me = c.addr[role];
   // Refetch when any transfer changes state (the shared poll updates `state` every 2 s).
   const changes = `${state.nextId}:${state.transfers.map((t) => t.status).join('')}`;
-  useEffect(() => {
-    let alive = true;
-    ch.getMovements(c, me)
-      .then((l) => alive && setList(l))
-      .catch(() => alive && setList([]));
-    return () => {
-      alive = false;
-    };
-  }, [c, me, changes]);
+  const list = useMovements(c, me, undefined, changes);
   const name = useNames(c, (list ?? []).flatMap((t) => [t.sender, t.recipient]));
 
   if (ticketId) return <Ticket ctx={ctx} id={BigInt(ticketId)} me={me} />;
@@ -2209,7 +2318,7 @@ function Movimientos({ ctx, roles, ticketId, path }) {
   const picker = roles.length > 1 && (
     <div className="chips scroll" role="tablist" aria-label="Cuenta">
       {byAccountOrder(roles).map((r) => (
-        <button key={r} role="tab" aria-selected={r === role} className={r === role ? 'on' : ''} onClick={() => (pickRole(r), setRole(r), setList(null))}>
+        <button key={r} role="tab" aria-selected={r === role} className={r === role ? 'on' : ''} onClick={() => (pickRole(r), setRole(r))}>
           {ACCOUNT_ES[r]}
         </button>
       ))}
@@ -2678,22 +2787,22 @@ function notificationsFor(rows, me, name) {
 }
 // "Read" marker per account: the notifications seen last time (id + status).
 const seenKey = (me) => `iris.seen.${me}`;
+
+/// Deletes what this device keeps for an account (on "Cerrar sesión" with "borrar mis datos").
+function forgetDevice(address) {
+  for (const k of [contactsKey(address), myClabeKey(address), seenKey(address)]) {
+    try {
+      localStorage.removeItem(k);
+    } catch {}
+  }
+}
 const notifSig = (n) => `${n.t.id}:${n.t.status}`;
 
 function Avisos({ ctx, role, link }) {
   const { c, state } = ctx;
   const me = c.addr[role];
-  const [list, setList] = useState(null);
   const changes = `${state.nextId}:${state.transfers.map((t) => t.status).join('')}`;
-  useEffect(() => {
-    let alive = true;
-    ch.getMovements(c, me, { limit: 30 })
-      .then((l) => alive && setList(l))
-      .catch(() => alive && setList([]));
-    return () => {
-      alive = false;
-    };
-  }, [c, me, changes]);
+  const list = useMovements(c, me, 30, changes);
   const name = useNames(c, (list ?? []).flatMap((t) => [t.sender, t.recipient]));
   const items = list ? notificationsFor(list, me, name) : [];
   const [seen] = useState(() => new Set(LS.get(seenKey(me)) ?? []));
@@ -2741,7 +2850,7 @@ const FAQ = [
 
 function AyudaPage({ ctx }) {
   const { state } = ctx;
-  const maxNow = state.us.maxAmount < state.mx.maxAmount ? state.us.maxAmount : state.mx.maxAmount;
+  const maxNow = ch.marketMax(state.market);
   return (
     <div className="screen">
       <h2>Ayuda</h2>
@@ -2831,7 +2940,8 @@ async function savePhoto(c, role, picked) {
   if (c.host?.[role]) {
     const m = await import('./host.js');
     const id = await m.bulletinUpload(picked.bytes);
-    photo.localPut(id, picked.dataUrl); // show it right away on this device
+    photo.localPut(id, picked.dataUrl); // show it right away on this device, and keep it to renew it later
+    photo.markSaved(id);
     return id;
   }
   const id = await photo.localCid(picked.bytes);
@@ -3000,8 +3110,7 @@ function Registro({ ctx, role, profile, needClabe, hasClabe, onDone, onCancel, o
           {photoErr && <small className="bad">{photoErr}</small>}
           {picked && (
             <small className="muted">
-              Lista: {Math.round(picked.bytes.length / 1024)} KB, {photo.PHOTO_SIZE}×{photo.PHOTO_SIZE} JPEG.{' '}
-              {c.host?.[role] ? 'Se guardará en Bulletin al terminar.' : <>Se guardará al terminar <Simulado /></>}
+              ✓ Foto lista. {c.host?.[role] ? 'Se guardará al terminar.' : <>Se guardará al terminar <Simulado /></>}
             </small>
           )}
           <label>
@@ -3013,8 +3122,9 @@ function Registro({ ctx, role, profile, needClabe, hasClabe, onDone, onCancel, o
             <textarea className="desc" rows={3} maxLength={280} value={description} onChange={(e) => setDescription(e.target.value)} placeholder="Ej. Recibo el apoyo de mi familia en Texas" />
           </label>
           <p className="privacy-note">
-            <Icon name="eye" size={16} /> Tu foto es <strong>pública</strong>: se guarda en Bulletin y cualquiera con su CID puede verla. Bulletin conserva los archivos unas 2 semanas.
+            <Icon name="eye" size={16} /> Tu foto es <strong>pública</strong>: cualquiera que vea tu perfil puede verla. Se guarda por unas 2 semanas; Iris te avisará en tu perfil para renovarla.
           </p>
+          {!c.host?.[role] && (
           <details className="help">
             <summary>Opciones avanzadas · pegar un CID</summary>
             <label>
@@ -3022,6 +3132,7 @@ function Registro({ ctx, role, profile, needClabe, hasClabe, onDone, onCancel, o
               <input className="mono" value={avatarCid} maxLength={128} onChange={(e) => (setPicked(null), setAvatarCid(e.target.value.trim()))} placeholder="bafk… o 0x…" />
             </label>
           </details>
+          )}
         </>
       )}
 
@@ -3073,6 +3184,8 @@ function Perfil({ ctx, roles }) {
   const [role, setRole] = useState(() => firstRole(roles));
   const [editing, setEditing] = useState(false);
   const [copied, setCopied] = useState(false);
+  const [showClabe, setShowClabe] = useState(false);
+  const [askLogout, setAskLogout] = useState(false);
   const p = state.profiles[role];
   const address = c.addr[role];
   const clabe = myClabe(ctx, role);
@@ -3116,9 +3229,10 @@ function Perfil({ ctx, roles }) {
           </div>
         </div>
         {p.description && <p>{p.description}</p>}
+        <PhotoRenewal ctx={ctx} role={role} profile={p} />
         <div className="card">
           <div className="card-head">
-            <strong>Billetera conectada</strong>
+            <strong>{ctx.inHost ? 'Sesión iniciada con tu Polkadot App' : 'Cuenta de demo'}</strong>
             <span className="ok">● activa</span>
           </div>
           <div className="row">
@@ -3134,17 +3248,98 @@ function Perfil({ ctx, roles }) {
           {clabe && (
             <div className="row">
               <span>CLABE</span>
-              <span className="mono">
-                {clabe}
-                {ch.bankOf(clabe) ? ` · ${ch.bankOf(clabe)}` : ''}
-              </span>
+              <button type="button" className="link mono" onClick={() => setShowClabe(!showClabe)} aria-label={showClabe ? 'Ocultar CLABE' : 'Mostrar CLABE'}>
+                {showClabe ? `${clabe}${ch.bankOf(clabe) ? ` · ${ch.bankOf(clabe)}` : ''}` : maskClabe(clabe)} <Icon name="eye" size={14} />
+              </button>
             </div>
           )}
           <small className="muted">Para enviarte dinero, basta con que escriban @{p.username}.</small>
         </div>
+        <div className="card trust-list">
+          <strong>Así cuidamos tus datos</strong>
+          <ul>
+            <li>Tus llaves viven en tu Polkadot App; Iris nunca las ve ni las guarda.</li>
+            <li>Tu CLABE se guarda cifrada: solo los cajeros aprobados pueden leerla para pagarte.</li>
+            <li>Cada movimiento de dinero lo apruebas tú en tu teléfono.</li>
+          </ul>
+        </div>
         <button onClick={() => setEditing(true)}>Editar perfil</button>
+        <button type="button" className="danger" onClick={() => setAskLogout(true)}>
+          Cerrar sesión
+        </button>
       </div>
       <Apariencia />
+      {askLogout && <LogoutDialog onLogout={(wipe) => ctx.logout({ wipe, address })} onStay={() => setAskLogout(false)} />}
+    </div>
+  );
+}
+
+/// Inside the Polkadot App: reminds the owner to save their photo again before Bulletin drops it (~14 days), using the
+/// copy this device kept. Saving the same bytes normally gives the same key, so the profile needs no new signature;
+/// if the key changes, the profile is updated with one signature. POR VERIFICAR on a phone.
+function PhotoRenewal({ ctx, role, profile }) {
+  const { c, busy, run } = ctx;
+  const id = profile.avatarCid;
+  const copy = id ? photo.localGet(id) : null;
+  const left = id ? photo.daysLeft(id) : null;
+  if (!c.host?.[role] || !copy || left === null || left > photo.WARN_DAYS) return null;
+
+  const renew = () =>
+    run('Renovando tu foto', async () => {
+      const m = await import('./host.js');
+      const newId = await m.bulletinUpload(photo.dataUrlBytes(copy));
+      photo.localPut(newId, copy);
+      photo.markSaved(newId);
+      if (newId !== id) await ch.send(c, role, 'remesa', 'setProfile', [profile.username, profile.name, profile.description, newId, '']);
+    });
+
+  return (
+    <div className="notice-soft with-icon">
+      <Icon name="bell" size={18} />
+      <span>
+        {left > 0 ? `Tu foto de perfil se guarda ${left === 1 ? '1 día más' : `${left} días más`}.` : 'Tu foto de perfil ya caducó.'} Renuévala para que
+        sigan viéndola.
+      </span>
+      <button type="button" className="small-btn" disabled={!!busy} onClick={renew}>
+        Renovar
+      </button>
+    </div>
+  );
+}
+
+/// "¿Cerrar sesión?" bottom sheet. Optionally deletes what this device keeps for the account.
+function LogoutDialog({ onLogout, onStay }) {
+  const [wipe, setWipe] = useState(false);
+  useEffect(() => {
+    const onKey = (e) => e.key === 'Escape' && onStay();
+    addEventListener('keydown', onKey);
+    return () => removeEventListener('keydown', onKey);
+  }, [onStay]);
+  return (
+    <div className="sheet-backdrop" onClick={onStay}>
+      <div className="sheet" role="alertdialog" aria-modal="true" aria-labelledby="logout-title" onClick={(e) => e.stopPropagation()}>
+        <span className="sheet-handle" aria-hidden="true" />
+        <span className="sheet-icon">
+          <Icon name="shield" size={28} />
+        </span>
+        <h2 id="logout-title">¿Cerrar sesión?</h2>
+        <p className="muted">Tu cuenta, tu dinero y tus movimientos quedan guardados en la blockchain. Para volver, solo inicia sesión otra vez.</p>
+        <label className="check-row">
+          <input type="checkbox" checked={wipe} onChange={(e) => setWipe(e.target.checked)} />
+          <span>
+            Borrar también mis datos de este dispositivo
+            <small className="muted">Tus contactos, la copia de tu CLABE y los avisos vistos. Úsalo si el teléfono no es tuyo.</small>
+          </span>
+        </label>
+        <div className="sheet-actions">
+          <button type="button" className="danger-solid" onClick={() => onLogout(wipe)}>
+            Cerrar sesión
+          </button>
+          <button type="button" autoFocus onClick={onStay}>
+            Cancelar
+          </button>
+        </div>
+      </div>
     </div>
   );
 }

@@ -74,5 +74,34 @@ export function localGet(id) {
   }
 }
 
+// ---------- renewal ----------
+// Bulletin keeps a file about 14 days. This device remembers when it saved each photo, so the owner is told before
+// it expires and can save it again from the copy kept here.
+export const KEEP_DAYS = 14;
+export const WARN_DAYS = 4; // remind when this many days (or fewer) are left
+const DAY_MS = 24 * 60 * 60 * 1000;
+const savedKey = (id) => `iris.photoAt.${id}`;
+
+export function markSaved(id, when = Date.now()) {
+  try {
+    localStorage.setItem(savedKey(id), String(when));
+  } catch {}
+}
+
+/// Days left before the photo expires (can be 0 or negative), or null if this device did not save it.
+export function daysLeft(id, now = Date.now()) {
+  let at = null;
+  try {
+    at = Number(localStorage.getItem(savedKey(id))) || null;
+  } catch {}
+  return at === null ? null : Math.ceil(KEEP_DAYS - (now - at) / DAY_MS);
+}
+
+/// "data:image/jpeg;base64,…" -> bytes, to upload the same photo again.
+export function dataUrlBytes(dataUrl) {
+  const b64 = String(dataUrl ?? '').split(',')[1] ?? '';
+  return Uint8Array.from(atob(b64), (ch) => ch.charCodeAt(0));
+}
+
 /// A key the Host gave us ("0x…") or a CID we computed ("bafk…").
 export const isHostKey = (id) => /^0x[0-9a-f]+$/i.test(id ?? '');

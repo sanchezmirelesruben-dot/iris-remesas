@@ -27,7 +27,7 @@
   --hero-bg: radial-gradient(120% 140% at 100% 0%, #3a2a0c 0%, #17130b 45%, #0b0b0c 100%);
   --hero-border: #f5b83d40;
   --hero-shine: #f5b83d10;
-  --title-grad: linear-gradient(90deg, #FFFFFF 0%, #FCD06B 60%, #F5B83D 100%);
+  --title-grad: linear-gradient(90deg, #FFFFFF 0%, #FCD06B 30%, #F5B83D 50%, #FCD06B 70%, #FFFFFF 100%);
   --loading-bg: radial-gradient(circle at 50% 40%, #1a1a1cf2, #000000f7 70%);
   --backdrop: #000000b3;
   --sk-mid: #26262a;
@@ -456,10 +456,12 @@ a.brand:hover .brand-mark { opacity: 0.85; }
 .timeline-v li:not(.done):not(.now) .tl-text strong { color: var(--subtle); }
 
 /* ======================= motion: page slides + press feedback ======================= */
-.slide-fwd { animation: slide-in-r 0.28s cubic-bezier(0.2, 0.8, 0.2, 1); }
-.slide-back { animation: slide-in-l 0.28s cubic-bezier(0.2, 0.8, 0.2, 1); }
-@keyframes slide-in-r { from { opacity: 0; transform: translateX(28px); } }
-@keyframes slide-in-l { from { opacity: 0; transform: translateX(-28px); } }
+.slide-fwd { animation: slide-in-r 0.34s cubic-bezier(0.22, 1, 0.36, 1) both; }
+.slide-back { animation: slide-in-l 0.34s cubic-bezier(0.22, 1, 0.36, 1) both; }
+@keyframes slide-in-r { from { opacity: 0; transform: translate3d(18px, 0, 0); } to { opacity: 1; transform: none; } }
+@keyframes slide-in-l { from { opacity: 0; transform: translate3d(-18px, 0, 0); } to { opacity: 1; transform: none; } }
+/* While a screen slides in, it must not widen the page (no sideways scrollbar or wobble on phones). */
+.app { overflow-x: clip; }
 
 /* Everything tappable sinks a little while pressed. */
 * { -webkit-tap-highlight-color: transparent; }
@@ -550,7 +552,10 @@ nav a.on { background: var(--accent); color: var(--accent-ink); }
 .section-head a { color: var(--accent-strong); }
 .tracker li.now::before { border-color: var(--accent); }
 .photo-badge { background: var(--accent); color: var(--accent-ink); }
-.welcome-hero h1 { background: var(--title-grad); -webkit-background-clip: text; background-clip: text; color: transparent; }
+.welcome-hero h1 { background: var(--title-grad) 0 50% / 200% 100% repeat-x; -webkit-background-clip: text; background-clip: text; color: transparent; animation: title-flow 6s linear infinite; }
+/* The gradient is twice the word's width; moving it by 200% shifts exactly one full copy, so the loop has no jump. */
+@keyframes title-flow { to { background-position: 200% 50%; } }
+@media (prefers-reduced-motion: reduce) { .welcome-hero h1 { animation: none; } }
 ::selection { background: var(--accent-soft); }
 .action-icon:not(.receive) { background: var(--accent); color: var(--accent-ink); }
 /* ---------- Polkadot App permissions ---------- */
@@ -589,7 +594,7 @@ nav a.on { background: var(--accent); color: var(--accent-ink); }
   --hero-bg: radial-gradient(120% 140% at 100% 0%, #FCE3A6 0%, #FFF4DC 45%, #FFFFFF 100%);
   --hero-border: #f2ae2e66;
   --hero-shine: #ffffff80;
-  --title-grad: linear-gradient(90deg, #141416 0%, #9A5F00 70%, #C98400 100%);
+  --title-grad: linear-gradient(90deg, #141416 0%, #9A5F00 30%, #C98400 50%, #9A5F00 70%, #141416 100%);
   --loading-bg: radial-gradient(circle at 50% 40%, #fffffff2, #f5f4f0f7 70%);
   --backdrop: #14141666;
   --sk-mid: #E4E2DB;
@@ -628,7 +633,7 @@ nav a.on { background: var(--accent); color: var(--accent-ink); }
   --hero-bg: radial-gradient(120% 140% at 100% 0%, #FCE3A6 0%, #FFF4DC 45%, #FFFFFF 100%);
   --hero-border: #f2ae2e66;
   --hero-shine: #ffffff80;
-  --title-grad: linear-gradient(90deg, #141416 0%, #9A5F00 70%, #C98400 100%);
+  --title-grad: linear-gradient(90deg, #141416 0%, #9A5F00 30%, #C98400 50%, #9A5F00 70%, #141416 100%);
   --loading-bg: radial-gradient(circle at 50% 40%, #fffffff2, #f5f4f0f7 70%);
   --backdrop: #14141666;
   --sk-mid: #E4E2DB;
@@ -650,3 +655,25 @@ nav a.on { background: var(--accent); color: var(--accent-ink); }
 .chips.scroll::-webkit-scrollbar { display: none; }
 .chips.scroll button { flex-shrink: 0; white-space: nowrap; }
 .card .chips.scroll, .screen .chips.scroll { margin: 0 -24px; padding: 2px 24px; }
+
+/* ---------- session (sign in / sign out) ---------- */
+.bar.info { background: var(--ok-soft); color: var(--ok); cursor: pointer; }
+.session-card { display: flex; align-items: center; gap: 12px; padding: 14px 16px; border-radius: 18px; background: var(--panel); border: 1.5px solid var(--line); text-align: left; }
+.session-card.on { border-color: #22c55e55; background: var(--ok-soft); }
+.session-icon { display: grid; place-items: center; width: 40px; height: 40px; flex: none; border-radius: 12px; background: var(--soft); color: var(--muted); }
+.session-card.on .session-icon { color: var(--ok); background: transparent; }
+.session-text { display: flex; flex-direction: column; gap: 2px; flex: 1; min-width: 0; }
+.session-text small { color: var(--muted); }
+.session-card .small-btn { flex: none; white-space: nowrap; }
+@media (max-width: 380px) { .session-card { flex-wrap: wrap; } .session-card .small-btn { width: 100%; } }
+.trust-list ul { margin: 8px 0 0; padding-left: 18px; display: grid; gap: 6px; color: var(--muted); font-size: 0.88rem; }
+.check-row { display: flex; flex-direction: row; align-items: flex-start; gap: 10px; text-align: left; padding: 12px; border-radius: 14px; background: var(--soft); cursor: pointer; }
+.check-row input { width: 20px; height: 20px; flex: none; margin-top: 2px; accent-color: var(--bad); }
+.check-row span { display: flex; flex-direction: column; gap: 2px; font-weight: 600; }
+.check-row small { font-weight: 400; }
+.sheet-icon { display: grid; place-items: center; width: 56px; height: 56px; border-radius: 18px; background: var(--ok-soft); color: var(--ok); }
+
+/* Gentle reminder with an action (e.g. renew the profile photo). */
+.notice-soft { display: flex; align-items: center; gap: 10px; padding: 12px 14px; border-radius: 14px; background: var(--accent-soft); color: var(--ink); font-size: 0.9rem; text-align: left; }
+.notice-soft > span { flex: 1; min-width: 0; }
+.notice-soft .small-btn { flex: none; }

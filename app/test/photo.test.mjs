@@ -47,3 +47,24 @@ test('isHostKey tells Host preimage keys from CIDs', () => {
   assert.equal(isHostKey('bafkreiabc'), false);
   assert.equal(isHostKey(''), false);
 });
+
+test('photo renewal: days left from when this device saved it, and the same bytes back from the kept copy', async () => {
+  const { markSaved, daysLeft, dataUrlBytes, KEEP_DAYS } = await import('../src/photo.js');
+  const store = new Map();
+  globalThis.localStorage = { getItem: (k) => store.get(k) ?? null, setItem: (k, v) => store.set(k, String(v)) };
+  try {
+    const day = 24 * 60 * 60 * 1000;
+    const t0 = Date.UTC(2026, 11, 1);
+    assert.equal(daysLeft('0xabc', t0), null); // not saved from this device: no reminder
+    markSaved('0xabc', t0);
+    assert.equal(daysLeft('0xabc', t0), KEEP_DAYS);
+    assert.equal(daysLeft('0xabc', t0 + 10 * day), 4);
+    assert.equal(daysLeft('0xabc', t0 + 14 * day), 0);
+    assert.ok(daysLeft('0xabc', t0 + 20 * day) < 0);
+  } finally {
+    delete globalThis.localStorage;
+  }
+  const bytes = new Uint8Array([0xff, 0xd8, 0xff, 0xe0, 1, 2, 3]);
+  const dataUrl = `data:image/jpeg;base64,${Buffer.from(bytes).toString('base64')}`;
+  assert.deepEqual(dataUrlBytes(dataUrl), bytes);
+});
