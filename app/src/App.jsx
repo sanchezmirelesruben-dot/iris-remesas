@@ -111,7 +111,8 @@ const STATUS_ES = {
 // keeps a copy on this device when the user types it; the demo browser can also decrypt it with the cashier key.
 const myClabeKey = (address) => `remesa.myclabe.${address}`;
 const myClabe = (ctx, role) => (role === 'nieta' && ctx.state.clabe) || LS.get(myClabeKey(ctx.c.addr[role])) || '';
-const maskClabe = (clabe) => `CLABE •••• ${clabe.slice(-4)}${ch.bankOf(clabe) ? ` · ${ch.bankOf(clabe)}` : ''}`;
+/// "CLABE •••• 7899 · BBVA" or "Tarjeta de débito •••• 5678": the receiving account, hidden but recognizable.
+const maskClabe = (acct) => `${ch.accountLabel(acct)} •••• ${acct.slice(-4)}${ch.accountBank(acct) ? ` · ${ch.accountBank(acct)}` : ''}`;
 
 const short = (a) => (a ? `${a.slice(0, 6)}…${a.slice(-4)}` : '');
 const mmss = (s) => (s <= 0 ? '00:00' : `${String(Math.floor(s / 60)).padStart(2, '0')}:${String(Math.floor(s % 60)).padStart(2, '0')}`);
@@ -412,10 +413,17 @@ export default function App() {
     } catch {}
     setHost({ conns: {} });
   };
-  const exitApp = () => {
+  const exitApp = async () => {
     setExitAsk(false);
-    setExited(true);
+    const inside = !!host;
     disconnect();
+    // Inside the Polkadot App: ask it to take the user out of Iris (to its app search). A browser tab cannot be closed
+    // by a page it did not open, so there (or if the Host refuses) the goodbye screen stays.
+    if (inside) {
+      const m = await import('./host.js');
+      if (await m.leaveHost()) return nav.replace(start);
+    }
+    setExited(true);
     nav.leave();
   };
   /// "Cerrar sesión": disconnects and goes back to the start screen. wipe also deletes what this device keeps for
@@ -1123,7 +1131,7 @@ function Inicio({ ctx, roles, link, start, onExit }) {
               {hidden ? <span className="hidden-amount">$ •••••</span> : <Money text={ch.fmtMXN(state.mxnBalance).replace(' MXN', '')} />} <span><Flag country="MX" size={20} /> MXN</span>
             </div>
             <small className="hero-sub">
-              {myClabe(ctx, role) ? maskClabe(myClabe(ctx, role)) : state.hasBank ? 'CLABE registrada · cifrada' : 'Agrega tu CLABE para recibir'}
+              {myClabe(ctx, role) ? maskClabe(myClabe(ctx, role)) : state.hasBank ? 'Cuenta registrada · cifrada' : 'Agrega tu CLABE o tarjeta para recibir'}
             </small>
             <a className="hero-btn" href={`#${link('recibido')}`}>
               <Icon name="qr" size={18} /> Cobrar con QR
@@ -2229,8 +2237,8 @@ function SpeiCard({ ctx, t }) {
         SPEI · orden #{String(t.id)} <Simulado />
       </div>
       <div className="row">
-        <span>CLABE</span>
-        <span className="mono">{clabe === null ? '…' : clabe || 'Cifrada (falta la llave de cajero)'}</span>
+        <span>{clabe ? ch.accountLabel(clabe) : 'Cuenta'}</span>
+        <span className="mono">{clabe === null ? '…' : (clabe && ch.showAccount(clabe)) || 'Cifrada (falta la llave de cajero)'}</span>
       </div>
       <div className="amount">{ch.fmtMXN(t.amountMXN)}</div>
       <div className="row muted">
@@ -3067,6 +3075,7 @@ function Registro({ ctx, role, profile, needClabe, hasClabe, onDone, onCancel, o
     }
   };
   const [clabe, setClabe] = useState('');
+  const [kind, setKind] = useState('clabe'); // 'clabe' | 'card': how the person receives (SPEI to a CLABE or debit card)
   const [avail, setAvail] = useState(null); // null: checking | 'free' | 'mine' | 'taken'
 
   const problem = ch.usernameProblem(username);
@@ -3094,11 +3103,25 @@ function Registro({ ctx, role, profile, needClabe, hasClabe, onDone, onCancel, o
   const steps = ['Usuario', 'Perfil', ...(showClabe ? ['Cuenta bancaria'] : [])];
   const last = step === steps.length - 1;
 
-  const clabeOk = ch.clabeValid(clabe);
-  const bank = clabe.length >= 3 ? ch.bankOf(clabe) : null;
+  // `clabe` holds the receiving account: a CLABE (18 digits) or a debit card (16), both stored encrypted the same way.
+  const clean = kind === 'card' ? ch.cleanCard : ch.cleanClabe;
+  const show = kind === 'card' ? ch.showCard : ch.showClabe;
+  const clabeOk = kind === 'card' ? ch.cardValid(clabe) : ch.clabeValid(clabe);
+  const bank = kind === 'clabe' && clabe.length >= 3 ? ch.bankOf(clabe) : null;
+  // Checked while typing: the bank as soon as there are 3 digits, the check digit at 18.
+  const clabeIssue = !clabe ? null : kind === 'card' ? ch.cardProblem(clabe) : ch.clabeProblem(clabe);
   let clabeMsg = null;
-  if (clabe.length > 0 && clabe.length < 18) clabeMsg = <small className="muted">Faltan {18 - clabe.length} dígitos{bank ? ` · ${bank}` : ''}</small>;
-  else if (clabe.length === 18) clabeMsg = clabeOk ? <small className="ok">✔ CLABE válida{bank ? ` · ${bank}` : ''}</small> : <small className="bad">✖ Esta CLABE no es válida. Revisa los dígitos.</small>;
+  if (kind === 'card') {
+    if (clabeIssue === 'short') clabeMsg = <small className="muted">Faltan {16 - clabe.length} dígitos</small>;
+    else if (clabeIssue === 'check') clabeMsg = <small className="bad">✖ Este número de tarjeta no es válido. Revisa los dígitos.</small>;
+    else if (clabeOk) clabeMsg = <small className="ok">✔ Número de tarjeta válido</small>;
+  } else if (clabeIssue === 'bank')
+    clabeMsg = <small className="bad">✖ Ningún banco usa el código {clabe.slice(0, 3)}. Revisa los primeros 3 dígitos.</small>;
+  else if (clabeIssue === 'short')
+    clabeMsg = <small className="muted">{bank ? `${bank} · ` : ''}Faltan {18 - clabe.length} dígitos</small>;
+  else if (clabeIssue === 'check')
+    clabeMsg = <small className="bad">✖ El último dígito no coincide{bank ? ` (${bank})` : ''}. Revisa que no falte, sobre o se cambie un número.</small>;
+  else if (clabeOk) clabeMsg = <small className="ok">✔ CLABE válida · {bank}</small>;
 
   // Why "Siguiente" is disabled, in plain words, instead of a silent grey button.
   let blocker = null;
@@ -3109,8 +3132,9 @@ function Registro({ ctx, role, profile, needClabe, hasClabe, onDone, onCancel, o
     else if (avail === 'taken') blocker = 'Ese usuario ya lo tiene alguien más.';
   }
   if (showClabe && step === 2) {
-    if (needClabe && !clabeOk) blocker = 'Escribe una CLABE válida de 18 dígitos.';
-    else if (clabe && !clabeOk) blocker = 'Corrige la CLABE o déjala vacía.';
+    const what = kind === 'card' ? 'tarjeta' : 'CLABE';
+    if (needClabe && !clabeOk) blocker = kind === 'card' ? 'Escribe una tarjeta de débito válida de 16 dígitos.' : 'Escribe una CLABE válida de 18 dígitos.';
+    else if (clabe && !clabeOk) blocker = `Corrige la ${what} o déjala vacía.`;
   }
 
   const save = async () => {
@@ -3232,14 +3256,44 @@ function Registro({ ctx, role, profile, needClabe, hasClabe, onDone, onCancel, o
         <>
           <h2>¿Dónde recibes tu dinero?</h2>
           <p className="muted">
-            {needClabe ? 'Tu CLABE de 18 dígitos. La encuentras en la app de tu banco.' : 'Opcional: solo si también quieres recibir dinero. Puedes agregarla después.'}
+            {needClabe ? 'Tu CLABE o tu tarjeta de débito. Las encuentras en la app de tu banco.' : 'Opcional: solo si también quieres recibir dinero. Puedes agregarla después.'}
           </p>
+          <div className="chips" role="tablist" aria-label="Tipo de cuenta">
+            {[
+              ['clabe', 'CLABE (18 dígitos)'],
+              ['card', 'Tarjeta de débito'],
+            ].map(([k, label]) => (
+              <button key={k} type="button" role="tab" aria-selected={kind === k} className={kind === k ? 'on' : ''} onClick={() => (setKind(k), setClabe(''))}>
+                {label}
+              </button>
+            ))}
+          </div>
           <label>
-            CLABE <Simulado />
-            <input autoFocus inputMode="numeric" autoComplete="off" className="mono" value={clabe} onChange={(e) => setClabe(e.target.value.replace(/\D/g, '').slice(0, 18))} placeholder="012 180 00123456789 9" />
+            {kind === 'card' ? 'Número de tarjeta de débito' : 'CLABE'} <Simulado />
+            <input
+              autoFocus
+              inputMode="numeric"
+              autoComplete="off"
+              className="mono"
+              value={show(clabe)}
+              onChange={(e) => {
+                const digits = clean(e.target.value);
+                // Backspace over one of the grouping spaces removes no digit: take the digit before it instead.
+                const erasedSpace = digits === clabe && e.target.value.length < show(clabe).length;
+                setClabe(erasedSpace ? clabe.slice(0, -1) : digits);
+              }}
+              onPaste={(e) => {
+                // Pasted as the bank shows it ("012-180-…", with spaces or a label): keep only the digits.
+                e.preventDefault();
+                setClabe(clean(e.clipboardData.getData('text')));
+              }}
+              placeholder={kind === 'card' ? '4152 3134 1234 5678' : '012 180 00123456789 9'}
+              aria-label={kind === 'card' ? 'Tarjeta de débito de 16 dígitos' : 'CLABE de 18 dígitos'}
+            />
             {clabeMsg}
           </label>
-          <p className="privacy-note"><Icon name="lock" size={16} /> Tu CLABE se guarda <strong>cifrada</strong>: nadie puede verla en la blockchain. Solo los cajeros aprobados la leen para depositarte. Quien te envía dinero solo necesita tu @usuario.</p>
+          {kind === 'card' && <small className="muted">Solo tarjetas de débito: a una tarjeta de crédito no se le puede depositar por SPEI.</small>}
+          <p className="privacy-note"><Icon name="lock" size={16} /> Tu {kind === 'card' ? 'tarjeta' : 'CLABE'} se guarda <strong>cifrada</strong>: nadie puede verla en la blockchain. Solo los cajeros aprobados la leen para depositarte. Quien te envía dinero solo necesita tu @usuario.</p>
         </>
       )}
 
@@ -3339,9 +3393,9 @@ function Perfil({ ctx, roles }) {
           </div>
           {clabe && (
             <div className="row">
-              <span>CLABE</span>
-              <button type="button" className="link mono" onClick={() => setShowClabe(!showClabe)} aria-label={showClabe ? 'Ocultar CLABE' : 'Mostrar CLABE'}>
-                {showClabe ? `${clabe}${ch.bankOf(clabe) ? ` · ${ch.bankOf(clabe)}` : ''}` : maskClabe(clabe)} <Icon name="eye" size={14} />
+              <span>Recibes en</span>
+              <button type="button" className="link mono" onClick={() => setShowClabe(!showClabe)} aria-label={showClabe ? 'Ocultar cuenta' : 'Mostrar cuenta'}>
+                {showClabe ? `${ch.showAccount(clabe)}${ch.accountBank(clabe) ? ` · ${ch.accountBank(clabe)}` : ''}` : maskClabe(clabe)} <Icon name="eye" size={14} />
               </button>
             </div>
           )}
@@ -3351,7 +3405,7 @@ function Perfil({ ctx, roles }) {
           <strong>Así cuidamos tus datos</strong>
           <ul>
             <li>Tus llaves viven en tu Polkadot App; Iris nunca las ve ni las guarda.</li>
-            <li>Tu CLABE se guarda cifrada: solo los cajeros aprobados pueden leerla para pagarte.</li>
+            <li>Tu CLABE o tarjeta se guarda cifrada: solo los cajeros aprobados pueden leerla para pagarte.</li>
             <li>Cada movimiento de dinero lo apruebas tú en tu teléfono.</li>
           </ul>
         </div>
@@ -3484,7 +3538,7 @@ function Recibido({ ctx }) {
         </div>
         <div className="muted">Saldo disponible</div>
         <div className="amount">{ch.fmtMXN(state.mxnBalance)}</div>
-        <div className="mono muted">{myClabe(ctx, 'nieta') ? maskClabe(myClabe(ctx, 'nieta')) : 'CLABE registrada · cifrada'}</div>
+        <div className="mono muted">{myClabe(ctx, 'nieta') ? maskClabe(myClabe(ctx, 'nieta')) : 'Cuenta registrada · cifrada'}</div>
       </div>
 
       <div className="card">

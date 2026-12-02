@@ -30,7 +30,7 @@ const revertName = async (p) => {
   assert.fail('expected revert');
 };
 const CID = 'bafkreigh2akiscaildcqabsyg3dfr6chu3fgpregiymsck7e7aqa4s52zy';
-const CLABE = '032180000118359719'; // valid check digit (BanBajío)
+const CLABE = '032180000118359719'; // only stored encrypted here, never validated (032 is not a SPEI bank code)
 
 before(async () => {
   let cfg;

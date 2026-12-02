@@ -113,22 +113,106 @@ export function usernameProblem(u) {
   return null;
 }
 
-/// CLABE check digit: weights 3,7,1 over the first 17 digits (Banxico standard).
-export function clabeValid(clabe) {
-  if (!/^\d{18}$/.test(clabe)) return false;
+// Every institution that holds accounts in SPEI, from Banco de México's list
+// (https://www.banxico.org.mx/cep-scl/listaInstituciones.do, read 2026-12-02, 97 rows). The first 3 digits of a CLABE are
+// the last 3 of Banxico's institution code (40012 -> "012" BBVA). Left out: BANXICO, CLS, INDEVAL and CoDi Valida,
+// which do not hold people's accounts. Names as people know them; Banxico's own short name where unsure.
+const BANKS = {
+  '002': 'Banamex', '006': 'Bancomext', '009': 'Banobras', '012': 'BBVA', '014': 'Santander', '019': 'Banjercito',
+  '021': 'HSBC', '030': 'BanBajío', '036': 'Inbursa', '042': 'Mifel', '044': 'Scotiabank', '058': 'Banregio',
+  '059': 'Invex', '060': 'Bansi', '062': 'Afirme', '072': 'Banorte', '106': 'Bank of America', '108': 'MUFG',
+  '110': 'J.P. Morgan', '112': 'Monex', '113': 'Ve por Más', '124': 'Citi México', '127': 'Banco Azteca',
+  '128': 'Kapital', '129': 'Barclays', '130': 'Compartamos', '132': 'Multiva', '133': 'Actinver', '135': 'Nafin',
+  '136': 'Intercam', '137': 'BanCoppel', '138': 'Ualá', '140': 'Consubanco', '141': 'Volkswagen Bank',
+  '145': 'Banco Base', '147': 'Bankaool', '148': 'PagaTodo', '150': 'Banco Inmobiliario', '151': 'Banco Dondé',
+  '152': 'Bancrea', '154': 'Banco Covalto', '155': 'ICBC', '156': 'Sabadell', '157': 'Shinhan', '158': 'Mizuho',
+  '159': 'Bank of China', '160': 'Banco S3', '166': 'Banco del Bienestar', '167': 'Hey Banco',
+  '168': 'Hipotecaria Federal', '170': 'Revolut', '600': 'Monex Casa de Bolsa', '601': 'GBM', '602': 'Masari',
+  '605': 'Value', '616': 'Finamex', '617': 'Valmex', '620': 'Profuturo', '631': 'TRF', '634': 'Fincomún',
+  '638': 'Nu México', '646': 'STP', '652': 'Credicapital', '653': 'Kuspit', '656': 'Unagra', '659': 'ASP Integra',
+  '660': 'Altor', '661': 'Klar', '670': 'Libertad', '677': 'Caja Popular Mexicana', '680': 'Cristóbal Colón',
+  '683': 'Caja Telefonistas', '684': 'Transfer', '685': 'FIRA', '688': 'Crediclub', '699': 'Fondeadora',
+  '703': 'Tesored', '706': 'Arcus', '710': 'NVIO', '714': 'PPBALANCEMX', '715': 'Cashi', '720': 'MexPago',
+  '721': 'albo', '722': 'Mercado Pago', '723': 'Cuenca', '725': 'CoopDesarrollo', '727': 'Transfer Direct',
+  '728': 'Spin by OXXO', '729': 'Depósitos y Pagos Digitales', '730': 'Clip', '732': 'Peibo', '734': 'Finco Pay',
+  '738': 'Fintoc',
+};
+
+/// Bank name for a CLABE (from its first 3 digits), or null if no SPEI institution has that code.
+export const bankOf = (clabe) => BANKS[String(clabe ?? '').slice(0, 3)] ?? null;
+
+/// The CLABE's last digit, computed from the other 17 (weights 3, 7, 1).
+const clabeCheckDigit = (clabe) => {
   const w = [3, 7, 1];
   let sum = 0;
   for (let i = 0; i < 17; i++) sum += (Number(clabe[i]) * w[i % 3]) % 10;
-  return (10 - (sum % 10)) % 10 === Number(clabe[17]);
+  return (10 - (sum % 10)) % 10;
+};
+
+/// What is wrong with a CLABE so far, or null if nothing is (yet):
+///   'bank'  -> the first 3 digits are not a SPEI institution (checked as soon as there are 3 digits);
+///   'short' -> fewer than 18 digits;
+///   'check' -> 18 digits but the last one does not match (a digit is wrong, missing or swapped).
+export function clabeProblem(clabe) {
+  const d = String(clabe ?? '');
+  if (!/^\d*$/.test(d)) return 'check';
+  if (d.length >= 3 && !bankOf(d)) return 'bank';
+  if (d.length < 18) return 'short';
+  if (d.length > 18 || clabeCheckDigit(d) !== Number(d[17])) return 'check';
+  return null;
 }
 
-// First 3 digits of a CLABE = bank. Only the most common ones; unknown codes just show no name.
-const BANKS = {
-  '002': 'Banamex', '012': 'BBVA', '014': 'Santander', '021': 'HSBC', '030': 'BanBajío', '036': 'Inbursa',
-  '044': 'Scotiabank', '058': 'Banregio', '072': 'Banorte', '127': 'Banco Azteca', '137': 'BanCoppel',
-  '638': 'Nu México', '646': 'STP', '722': 'Mercado Pago',
-};
-export const bankOf = (clabe) => BANKS[clabe.slice(0, 3)] ?? null;
+/// 18 digits, an existing bank and a matching check digit. It cannot tell whether the account is open or whose it is:
+/// only a bank can (see README, "Qué es real y qué es simulado").
+export const clabeValid = (clabe) => clabeProblem(clabe) === null;
+
+/// What the user typed or pasted ("012 180-00123456789 9") -> just the digits, at most 18.
+export const cleanClabe = (text) => String(text ?? '').replace(/\D/g, '').slice(0, 18);
+
+// ---------- debit card (SPEI also deposits to a 16-digit debit card) ----------
+
+/// Luhn check, the standard last digit of every payment card.
+function luhnOk(d) {
+  let sum = 0;
+  for (let i = 0; i < d.length; i++) {
+    let n = Number(d[d.length - 1 - i]);
+    if (i % 2 === 1) {
+      n *= 2;
+      if (n > 9) n -= 9;
+    }
+    sum += n;
+  }
+  return sum % 10 === 0;
+}
+
+/// 'short' (fewer than 16 digits), 'check' (16 digits that fail Luhn) or null. Like the CLABE, it cannot tell whether
+/// the card is active or whose it is.
+export function cardProblem(card) {
+  const d = String(card ?? '');
+  if (!/^\d*$/.test(d)) return 'check';
+  if (d.length < 16) return 'short';
+  if (d.length > 16 || !luhnOk(d)) return 'check';
+  return null;
+}
+export const cardValid = (card) => cardProblem(card) === null;
+export const cleanCard = (text) => String(text ?? '').replace(/\D/g, '').slice(0, 16);
+/// "4152313412345678" -> "4152 3134 1234 5678".
+export const showCard = (card) => (String(card ?? '').match(/\d{1,4}/g) ?? []).join(' ');
+
+// ---------- the account a person receives at: a CLABE (18 digits) or a debit card (16) ----------
+// Both are stored the same way (encrypted, bankRef); the length tells them apart.
+export const accountKind = (acct) => (String(acct ?? '').length === 16 ? 'card' : 'clabe');
+export const accountValid = (acct) => (accountKind(acct) === 'card' ? cardValid(acct) : clabeValid(acct));
+export const accountLabel = (acct) => (accountKind(acct) === 'card' ? 'Tarjeta de débito' : 'CLABE');
+export const showAccount = (acct) => (accountKind(acct) === 'card' ? showCard(acct) : showClabe(acct));
+/// Bank name: from a CLABE's first 3 digits. A card number does not say its bank reliably, so null.
+export const accountBank = (acct) => (accountKind(acct) === 'card' ? null : bankOf(acct));
+
+/// Digits grouped the way banks print a CLABE: bank, branch, account, check digit -> "012 180 00123456789 9".
+export function showClabe(clabe) {
+  const d = String(clabe ?? '');
+  return [d.slice(0, 3), d.slice(3, 6), d.slice(6, 17), d.slice(17)].filter(Boolean).join(' ');
+}
 
 /// "María López" -> "ML", "maria_mx" -> "MA". For the avatar while there is no photo.
 export const initials = (profile) => {

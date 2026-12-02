@@ -4,7 +4,7 @@
 // Browser only.
 import { createChainClient } from '@parity/product-sdk/chain';
 import { createContract, createContractRuntimeFromClient } from '@parity/product-sdk/contracts';
-import { getAccountsProvider, getPreimageManager, getTruApi, isInsideContainer, requestResourceAllocation } from '@parity/product-sdk/host';
+import { getAccountsProvider, getPreimageManager, getTruApi, isInsideContainer, navigateTo, requestResourceAllocation } from '@parity/product-sdk/host';
 import { SignerManager } from '@parity/product-sdk/wallet';
 import { devnet_asset_hub } from '@parity/product-sdk-descriptors/devnet-asset-hub';
 import { Remesa } from './chain.js';
@@ -38,6 +38,21 @@ export function productIdFromHost(hostname) {
 const withTimeout = (p, ms, fallback) => Promise.race([p, new Promise((r) => setTimeout(() => r(fallback), ms))]);
 
 export const inHost = () => withTimeout(isInsideContainer().catch(() => false), 3000, false);
+
+/// Where "Salir de la app" sends the user inside the Polkadot App: its app search. The SDK has no "close the
+/// product" call; navigateTo with a .dot link opens another app/route inside the container (product-sdk-host 0.39
+/// typings, navigateTo, whose own example is "https://search.dot"). POR VERIFICAR on a phone.
+export const EXIT_URL = 'https://search.dot';
+
+/// Leaves Iris inside the Polkadot App. true if the Host took the navigation; false to fall back to the goodbye screen.
+export async function leaveHost() {
+  try {
+    const r = await withTimeout(navigateTo(EXIT_URL), 3000, null);
+    return !!r?.ok;
+  } catch {
+    return false;
+  }
+}
 
 /// The app's .dot name as the Host knows it (getProductContext); if the Host does not answer in time, read it from
 /// the URL. Every Product account is derived from this name.
