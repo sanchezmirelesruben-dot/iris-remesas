@@ -28,6 +28,11 @@
   --hero-border: #f5b83d40;
   --hero-shine: #f5b83d10;
   --title-grad: linear-gradient(90deg, #FFFFFF 0%, #FCD06B 30%, #F5B83D 50%, #FCD06B 70%, #FFFFFF 100%);
+  --bd-blob-a: #f5b83d2e;
+  --bd-blob-b: #fcd06b1f;
+  --bd-blob-c: #b8860b26;
+  --bd-line: #fcd06b1c;
+  --bd-node: #fcd06b59;
   --loading-bg: radial-gradient(circle at 50% 40%, #1a1a1cf2, #000000f7 70%);
   --backdrop: #000000b3;
   --sk-mid: #26262a;
@@ -597,6 +602,11 @@ nav a.on { background: var(--accent); color: var(--accent-ink); }
   --hero-border: #f2ae2e66;
   --hero-shine: #ffffff80;
   --title-grad: linear-gradient(90deg, #141416 0%, #9A5F00 30%, #C98400 50%, #9A5F00 70%, #141416 100%);
+  --bd-blob-a: #f5b83d47;
+  --bd-blob-b: #fce3a6b3;
+  --bd-blob-c: #f2ae2e2e;
+  --bd-line: #9a5f0021;
+  --bd-node: #c9840066;
   --loading-bg: radial-gradient(circle at 50% 40%, #fffffff2, #f5f4f0f7 70%);
   --backdrop: #14141666;
   --sk-mid: #E4E2DB;
@@ -636,6 +646,11 @@ nav a.on { background: var(--accent); color: var(--accent-ink); }
   --hero-border: #f2ae2e66;
   --hero-shine: #ffffff80;
   --title-grad: linear-gradient(90deg, #141416 0%, #9A5F00 30%, #C98400 50%, #9A5F00 70%, #141416 100%);
+  --bd-blob-a: #f5b83d47;
+  --bd-blob-b: #fce3a6b3;
+  --bd-blob-c: #f2ae2e2e;
+  --bd-line: #9a5f0021;
+  --bd-node: #c9840066;
   --loading-bg: radial-gradient(circle at 50% 40%, #fffffff2, #f5f4f0f7 70%);
   --backdrop: #14141666;
   --sk-mid: #E4E2DB;
@@ -738,3 +753,34 @@ nav a.on { background: var(--accent); color: var(--accent-ink); }
 .inv-incoming .actions { margin: 0; }
 .inversa .section-head { flex-wrap: wrap; gap: 6px; }
 .inversa .timeline-v { margin: 12px 0; }
+
+/* Welcome screen background: drifting gold light + a floating network like the Iris mark (colors: --bd-*) */
+.welcome-bg { position: fixed; inset: 0; z-index: 0; overflow: hidden; pointer-events: none; }
+.welcome-main { position: relative; z-index: 1; }
+.bd-blob { position: absolute; border-radius: 50%; filter: blur(60px); will-change: transform; }
+.bd-blob.a { width: 70vmax; height: 70vmax; left: -25vmax; top: -30vmax; background: radial-gradient(circle, var(--bd-blob-a), transparent 65%); animation: bd-drift-a 22s ease-in-out infinite alternate; }
+.bd-blob.b { width: 60vmax; height: 60vmax; right: -25vmax; top: 20vh; background: radial-gradient(circle, var(--bd-blob-b), transparent 65%); animation: bd-drift-b 28s ease-in-out infinite alternate; }
+.bd-blob.c { width: 55vmax; height: 55vmax; left: -10vmax; bottom: -30vmax; background: radial-gradient(circle, var(--bd-blob-c), transparent 65%); animation: bd-drift-c 25s ease-in-out infinite alternate; }
+.bd-net { position: absolute; inset: -6%; width: 112%; height: 112%; animation: bd-float 40s ease-in-out infinite alternate; }
+.bd-lines line { stroke: var(--bd-line); stroke-width: 1.2; stroke-dasharray: 6 5; animation: bd-flow 14s linear infinite; }
+.bd-nodes circle { fill: var(--bd-node); transform-box: fill-box; transform-origin: center; animation: bd-pulse 4s ease-in-out infinite; }
+@keyframes bd-drift-a { to { transform: translate3d(18vmax, 14vmax, 0) scale(1.15); } }
+@keyframes bd-drift-b { to { transform: translate3d(-16vmax, 10vmax, 0) scale(0.9); } }
+@keyframes bd-drift-c { to { transform: translate3d(14vmax, -12vmax, 0) scale(1.1); } }
+@keyframes bd-float { 0% { transform: translate3d(0, 0, 0) rotate(0deg); } 100% { transform: translate3d(-3%, -4%, 0) rotate(4deg); } }
+@keyframes bd-flow { to { stroke-dashoffset: -110; } }
+@keyframes bd-pulse { 0%, 100% { opacity: 0.45; transform: scale(1); } 50% { opacity: 1; transform: scale(1.6); } }
+@media (prefers-reduced-motion: reduce) {
+  .bd-blob, .bd-net, .bd-lines line, .bd-nodes circle { animation: none; }
+}
+
+/* Cobrar: QR or payment link */
+.cobrar { display: flex; flex-direction: column; gap: 12px; }
+.cobrar .chips { align-self: flex-start; }
+.cobro-amount { display: flex; flex-direction: column; gap: 6px; font-size: 0.9rem; color: var(--muted); }
+.cobro-amount .at-input { padding-right: 14px; }
+.cobro-amount .at-input input { flex: 1; width: auto; min-width: 0; }
+.cobro-link { width: 100%; font-size: 0.85rem; }
+.cobro-actions { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+.cobro-actions .primary { grid-column: 1 / -1; }
+.cobro-banner { margin-bottom: 4px; }

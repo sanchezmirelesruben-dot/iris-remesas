@@ -151,6 +151,10 @@ const OPS = [
 const PAGES = new Set([...TABS.map(([k]) => k), ...OPS.map(([k]) => k), 'contactos', 'avisos', 'ayuda', 'transparencia', 'eeuu']);
 // Recipient picked on the home screen ("Envía de nuevo"); Enviar reads it once when it opens.
 let pendingRecipient = null;
+// Amount (USD) asked by a payment request ("#pagar/maria/100" or a QR with "?monto="); Enviar reads it once.
+let pendingAmount = null;
+// The open payment request, shown on the start screen of the Polkadot App until the person signs in.
+let pendingCobro = null;
 // Account chosen on the start menu ("Enviar dinero" -> EE. UU., "Recibir dinero" -> México).
 let homeRole = 'abuelita';
 // Polkadot App: which demo role each screen signs as, and back. "enviar/perfil" keeps the role of "enviar".
@@ -338,6 +342,19 @@ export default function App() {
     return () => clearInterval(t);
   }, []);
 
+  // A payment link ("#pagar/maria/100"): remember who and how much, and open the send form with them filled in.
+  // Inside the Polkadot App the person signs in first, on the start screen, which shows the request.
+  useEffect(() => {
+    if (host === undefined || !route.startsWith('pagar/')) return;
+    const r = ch.parseCobro(route);
+    if (r) {
+      pendingRecipient = r.key;
+      pendingAmount = r.amount || null;
+      pendingCobro = r;
+    }
+    nav.replace(host ? (host.conns.abuelita ? `${HOST_PAGE.abuelita}/accion` : '') : 'enviar');
+  }, [route, host]);
+
   const ready = !!(cfg?.usd && cfg?.remesa);
   // Inside the Polkadot App the screen decides the role: #enviar -> abuelita, #recibido -> nieta, anything else -> home.
   const hostRole = host ? HOST_ROLE_OF[route.split('/')[0]] : undefined;
@@ -478,6 +495,7 @@ export default function App() {
   const connectRole = (role, target = HOST_PAGE[role]) =>
     run('Iniciando sesión con la Polkadot App', async () => {
       setInfo(null);
+      if (pendingCobro && target === HOST_PAGE[role]) target = `${HOST_PAGE.abuelita}/accion`; // pay the request
       if (!host.conns[role]) {
         const m = await import('./host.js');
         keepConn(m, await m.connectHost(cfg.remesa, readAccounts().current, cfg.inversa));
@@ -552,6 +570,7 @@ export default function App() {
           busy={busy}
           ready={ready}
           session={host.conns.abuelita ? getAddress(host.conns.abuelita.h.me.h160Address) : null}
+          request={pendingCobro}
           onPick={connectRole}
           onLogin={() => connectRole('abuelita')}
           onCreate={() => connectRole('abuelita', `${HOST_PAGE.abuelita}/crear`)}
@@ -1308,6 +1327,117 @@ function InverseIncoming({ ctx, t, onChange }) {
   );
 }
 
+/// "Cobrar": two ways to ask for money, both with only the public @username and an optional amount in USD.
+/// QR: shown in person and scanned from "Enviar". Link: sent by WhatsApp or any app; it opens Iris with the
+/// @username and the amount filled in.
+function CobrarCard({ ctx, username }) {
+  const [mode, setMode] = useState('qr');
+  const [amount, setAmount] = useState('');
+  const [qr, setQr] = useState(null);
+  const [note, setNote] = useState(null);
+  const asked = ch.cobroAmount(amount);
+  useEffect(() => {
+    if (!username) return setQr(null);
+    QRCode.toDataURL(ch.cobroQr(username, asked), { margin: 1, width: 180 }).then(setQr);
+  }, [username, asked]);
+  if (!username)
+    return (
+      <div className="card">
+        <strong>Cobrar</strong>
+        <small className="muted">Elige tu @usuario en Perfil para poder cobrar.</small>
+      </div>
+    );
+  const link = ch.cobroLink(username, asked);
+  const what = asked ? ch.fmtUSD(ch.parseUnits(asked, 18)) : 'dinero';
+  const message = `¡Hola! Envíame ${what} con Iris a @${username}: ${link}
+Si el enlace no abre, entra a iris-remesas.dot en la Polkadot App y envía a @${username}.`;
+  const flash = (t) => {
+    setNote(t);
+    setTimeout(() => setNote(null), 2500);
+  };
+  const copy = async (text, done) => {
+    try {
+      await navigator.clipboard.writeText(text);
+      flash(done);
+    } catch {
+      flash('No se pudo copiar aquí: mantén presionado el enlace para copiarlo.');
+    }
+  };
+  const share = async () => {
+    if (navigator.share) {
+      try {
+        return await navigator.share({ title: 'Cobro con Iris', text: message });
+      } catch (e) {
+        if (e?.name === 'AbortError') return;
+      }
+    }
+    copy(message, 'Mensaje copiado: pégalo donde quieras.');
+  };
+  const whatsapp = async () => {
+    const url = `https://wa.me/?text=${encodeURIComponent(message)}`;
+    if (!ctx.inHost) return void window.open(url, '_blank', 'noopener');
+    const m = await import('./host.js');
+    const r = await m.openExternal(url);
+    if (r !== 'opened') flash(r === 'denied' ? 'Sin ese permiso no podemos abrir WhatsApp. Usa «Copiar enlace».' : 'No se pudo abrir WhatsApp. Usa «Copiar enlace».');
+  };
+
+  return (
+    <div className="card cobrar">
+      <div className="card-head">
+        <strong>Cobrar</strong>
+      </div>
+      <div className="chips" role="tablist" aria-label="Forma de cobrar">
+        {[
+          ['qr', 'Código QR'],
+          ['link', 'Enlace de cobro'],
+        ].map(([k, label]) => (
+          <button key={k} type="button" role="tab" aria-selected={mode === k} className={mode === k ? 'on' : ''} onClick={() => setMode(k)}>
+            {label}
+          </button>
+        ))}
+      </div>
+      <label className="cobro-amount">
+        <span>¿Cuánto te deben enviar? (opcional)</span>
+        <span className="at-input">
+          <span>$</span>
+          <input inputMode="decimal" value={ch.showAmount(amount)} onChange={(e) => setAmount(ch.cleanAmount(e.target.value))} placeholder="Cualquier monto" aria-label="Monto a cobrar en dólares" />
+          <span className="muted">USD</span>
+        </span>
+      </label>
+
+      {mode === 'qr' && (
+        <>
+          {qr && <img className="qr" src={qr} alt={`Código QR para enviarte ${what} a @${username}`} />}
+          <small className="muted">
+            Muéstralo para que te envíen {what}. Lo escanean desde «Enviar» y les llena tu @usuario{asked ? ' y el monto' : ''}.
+          </small>
+        </>
+      )}
+
+      {mode === 'link' && (
+        <>
+          <input className="mono cobro-link" readOnly value={link} onFocus={(e) => e.target.select()} aria-label="Tu enlace de cobro" />
+          <div className="cobro-actions">
+            <button type="button" className="primary" onClick={whatsapp}>
+              Enviar por WhatsApp
+            </button>
+            <button type="button" onClick={share}>
+              Compartir
+            </button>
+            <button type="button" onClick={() => copy(link, 'Enlace copiado.')}>
+              Copiar enlace
+            </button>
+          </div>
+          <small className="muted">
+            Quien lo abra entra a Iris con tu @usuario{asked ? ' y el monto' : ''} ya puestos. Solo lleva tu @usuario: nunca tu CLABE.
+          </small>
+        </>
+      )}
+      {note && <small className="ok">{note}</small>}
+    </div>
+  );
+}
+
 /// Read errors in plain words. The usual one: the browser is on Polkadot TestNet, whose deployed Remesa is an older
 /// version without the new functions (profiles, movements, encrypted CLABE), so every read reverts.
 function NetworkError({ cfg, error }) {
@@ -1600,10 +1730,46 @@ function CrearCuenta({ ctx, link, go }) {
   return <Registro ctx={ctx} role="nieta" profile={p} hasClabe={state.hasBank} onDone={done} onCancel={() => go(link('inicio'))} />;
 }
 
-function HostHome({ state, busy, ready, session, onPick, onLogin, onCreate, onAdd, onLogout, onDemo, onExit, onOps }) {
+// The welcome screen's moving background: soft gold light and a floating network like the Iris mark.
+// Points of a 400 x 800 field and the pairs joined by a line. Colors come from the theme (--bd-*), so it fits the
+// light and the dark mode; with "reduce motion" on it stays still (styles.css).
+const BD_NODES = [
+  [40, 90], [150, 40], [290, 70], [370, 160], [230, 170], [90, 230], [330, 290], [170, 320], [40, 400],
+  [260, 420], [370, 480], [120, 520], [220, 590], [340, 640], [60, 680], [180, 740], [310, 770],
+];
+const BD_LINKS = [
+  [0, 1], [1, 2], [2, 3], [1, 4], [2, 4], [0, 5], [4, 5], [3, 6], [4, 6], [5, 7], [6, 7], [5, 8], [7, 9], [6, 9],
+  [9, 10], [8, 11], [9, 11], [11, 12], [10, 13], [12, 13], [11, 14], [12, 15], [14, 15], [13, 16], [15, 16], [7, 11],
+];
+
+function WelcomeBackdrop() {
+  return (
+    <div className="welcome-bg" aria-hidden="true">
+      <span className="bd-blob a" />
+      <span className="bd-blob b" />
+      <span className="bd-blob c" />
+      <svg className="bd-net" viewBox="0 0 400 800" preserveAspectRatio="xMidYMid slice">
+        <g className="bd-lines">
+          {BD_LINKS.map(([a, b]) => (
+            <line key={`${a}-${b}`} x1={BD_NODES[a][0]} y1={BD_NODES[a][1]} x2={BD_NODES[b][0]} y2={BD_NODES[b][1]} />
+          ))}
+        </g>
+        <g className="bd-nodes">
+          {BD_NODES.map(([x, y], i) => (
+            <circle key={i} cx={x} cy={y} r={i % 3 === 0 ? 4 : 3} style={{ animationDelay: `${(i * 0.37) % 4}s` }} />
+          ))}
+        </g>
+      </svg>
+    </div>
+  );
+}
+
+function HostHome({ state, busy, ready, session, request, onPick, onLogin, onCreate, onAdd, onLogout, onDemo, onExit, onOps }) {
   const rate = homeRate(state);
   return (
-    <main className="single slide-fwd">
+    <>
+    <WelcomeBackdrop />
+    <main className="single slide-fwd welcome-main">
       <div className="welcome">
         <div className="welcome-hero">
           <img src={`${import.meta.env.BASE_URL}iris-mark.png`} alt="" className="welcome-mark" />
@@ -1616,6 +1782,15 @@ function HostHome({ state, busy, ready, session, onPick, onLogin, onCreate, onAd
           )}
         </div>
         {!ready && <p className="bad">Falta la dirección del contrato en esta versión de la app.</p>}
+        {request && (
+          <div className="notice-soft with-icon cobro-banner">
+            <Icon name="send" size={18} />
+            <span>
+              <strong>@{request.key}</strong> te pide {request.amount ? <strong>{ch.fmtUSD(ch.parseUnits(request.amount, 18))}</strong> : 'dinero'}.{' '}
+              {onLogin ? 'Inicia sesión para enviárselo.' : 'Toca «Enviar dinero».'}
+            </span>
+          </div>
+        )}
         {onLogin && <SessionCard session={session} busy={busy} ready={ready} onLogin={onLogin} onCreate={onCreate} onAdd={onAdd} onLogout={onLogout} />}
         <button className="action-card" disabled={!!busy || !ready} onClick={() => onPick('abuelita')}>
           <span className="action-icon send">
@@ -1659,6 +1834,7 @@ function HostHome({ state, busy, ready, session, onPick, onLogin, onCreate, onAd
         <small className="muted center">build {__BUILD__}</small>
       </div>
     </main>
+    </>
   );
 }
 
@@ -1773,7 +1949,7 @@ function Inicio({ ctx, roles, link, start, onExit }) {
         </a>
         <div>
           <small className="muted">{sender ? 'Cuenta para enviar · EE. UU.' : 'Cuenta para recibir · México'}</small>
-          <h2>Hola</h2>
+          <h2>¡Hola!</h2>
         </div>
         <a className="bell" href={`#${link('avisos')}`} aria-label={unread ? `Avisos: ${unread} nuevos` : 'Avisos'}>
           <Icon name="bell" size={22} />
@@ -1822,7 +1998,7 @@ function Inicio({ ctx, roles, link, start, onExit }) {
               {myClabe(ctx, role) ? maskClabe(myClabe(ctx, role)) : state.hasBank ? 'Cuenta registrada · cifrada' : 'Agrega tu CLABE o tarjeta para recibir'}
             </small>
             <a className="hero-btn" href={`#${link('recibido')}`}>
-              <Icon name="qr" size={18} /> Cobrar con QR
+              <Icon name="qr" size={18} /> Cobrar
             </a>
           </>
         )}
@@ -2236,12 +2412,17 @@ function Enviar({ ctx, link, step: routeStep, goStep }) {
   const [key, setKey] = useState(() => {
     const picked = pendingRecipient;
     pendingRecipient = null;
+    pendingCobro = null; // the request is now in the form
     return picked ?? '';
   });
   const [skipSignup, setSkipSignup] = useState(false);
   const [to, setTo] = useState(null); // profile of whoever the key belongs to
   const [owner, setOwner] = useState(null); // address the key resolves to (ZERO if nobody)
-  const [amount, setAmount] = useState('100');
+  const [amount, setAmount] = useState(() => {
+    const asked = pendingAmount;
+    pendingAmount = null;
+    return asked || '100';
+  });
   const [q, setQ] = useState(null);
   const [dismissed, setDismissed] = useState(0n);
   const [scanning, setScanning] = useState(false);
@@ -2435,8 +2616,9 @@ function Enviar({ ctx, link, step: routeStep, goStep }) {
             </label>
             {scanning && (
               <QrScanner
-                onResult={(k) => {
+                onResult={(k, asked) => {
                   setKey(k);
+                  if (asked) setAmount(asked);
                   setScanning(false);
                   haptic(10);
                 }}
@@ -2608,10 +2790,10 @@ function QrScanner({ onResult, onClose }) {
         ctx2d.drawImage(v, 0, 0);
         const code = jsQR(ctx2d.getImageData(0, 0, canvas.width, canvas.height).data, canvas.width, canvas.height);
         if (code) {
-          const key = ch.parseRemesaQr(code.data);
-          if (key) {
+          const r = ch.parseCobro(code.data);
+          if (r && code.data.startsWith(ch.QR_PREFIX)) {
             done = true;
-            return onResult(key);
+            return onResult(r.key, r.amount);
           }
           setMsg('Ese QR no es de Remesa.');
         }
@@ -4345,16 +4527,6 @@ function Recibido({ ctx }) {
   const incoming = state.transfers.find((t) => t.recipient === c.addr.nieta && t.statusName === 'Assigned');
   const [paidTx, setPaidTx] = useState(null);
   const [qr, setQr] = useState(null);
-  // QR the sender scans to fill in the recipient key. Prefix "remesa:" tells our scanner it is ours.
-  const [myQr, setMyQr] = useState(null);
-
-  // The QR carries the public @username, never the CLABE (that one is private and encrypted).
-  useEffect(() => {
-    const u = state.profiles.nieta.username;
-    if (!u) return setMyQr(null);
-    QRCode.toDataURL(`${ch.QR_PREFIX}${u}`, { margin: 1, width: 160 }).then(setMyQr);
-  }, [state.profiles.nieta.username]);
-
   useEffect(() => {
     setPaidTx(null);
     if (!latest) return;
@@ -4380,13 +4552,7 @@ function Recibido({ ctx }) {
         <div className="mono muted">{myClabe(ctx, 'nieta') ? maskClabe(myClabe(ctx, 'nieta')) : 'Cuenta registrada · cifrada'}</div>
       </div>
 
-      <div className="card">
-        <div className="card-head">
-          <strong>Mi código para cobrar</strong>
-        </div>
-        {myQr && <img className="qr" src={myQr} alt="Código QR con tu clave para recibir dinero" />}
-        <small className="muted">Muéstralo para que te envíen dinero. Lo escanean desde la pantalla "Enviar".</small>
-      </div>
+      <CobrarCard ctx={ctx} username={state.profiles.nieta.username} />
 
       {incoming && <div className="notice wait"><Loader /> Tu dinero viene en camino (envío #{String(incoming.id)})…</div>}
 

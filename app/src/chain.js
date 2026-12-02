@@ -482,9 +482,49 @@ export async function autoReleaseTick(c, log = console.log) {
   }
 }
 
-/// "remesa:<alias or CLABE>" is what the recipient's QR holds; anything else is not ours.
+/// "remesa:<username>" is what the recipient's QR holds; "remesa:<username>?monto=100" also asks for an amount (USD).
+/// Anything else is not ours.
 export const QR_PREFIX = 'remesa:';
-export const parseRemesaQr = (text) => (text?.startsWith(QR_PREFIX) ? text.slice(QR_PREFIX.length).trim() || null : null);
+
+// ---------- asking for money: QR and payment link ----------
+// Both carry only the public @username and, optionally, an amount in USD: never the CLABE.
+
+/// The link opens Iris at "#pagar/<username>[/<amount>]". Through the Polkadot Web gateway (dot.li) when it is
+/// shared outside the Polkadot App. POR VERIFICAR: whether the gateway passes the "#…" part to the app.
+export const COBRO_LINK = 'https://iris-remesas.dot.li/';
+
+/// Normalizes an amount for a request: "100", "99.50"; '' when empty or not a positive number.
+export function cobroAmount(amount) {
+  const v = cleanAmount(String(amount ?? ''));
+  return v && Number(v) > 0 ? v.replace(/\.$/, '') : '';
+}
+
+/// QR text: "remesa:maria" or "remesa:maria?monto=100".
+export const cobroQr = (username, amount) => `${QR_PREFIX}${username}${cobroAmount(amount) ? `?monto=${cobroAmount(amount)}` : ''}`;
+
+/// Link: "https://iris-remesas.dot.li/#pagar/maria/100".
+export const cobroLink = (username, amount) => `${COBRO_LINK}#pagar/${username}${cobroAmount(amount) ? `/${cobroAmount(amount)}` : ''}`;
+
+/// A QR text, a link or an app route ("pagar/maria/100") -> { key, amount } (amount '' if none); null if not ours.
+export function parseCobro(text) {
+  const t = String(text ?? '').trim();
+  let key = null;
+  let amount = '';
+  if (t.startsWith(QR_PREFIX)) {
+    const [k, query = ''] = t.slice(QR_PREFIX.length).split('?');
+    key = k.trim();
+    amount = new URLSearchParams(query).get('monto') ?? '';
+  } else {
+    const m = t.match(/(?:^|#)pagar\/([^/?#\s]+)(?:\/([^/?#\s]+))?/);
+    if (m) [, key, amount = ''] = m;
+  }
+  key = (key ?? '').replace(/^@/, '').toLowerCase();
+  if (!key) return null;
+  return { key, amount: cobroAmount(decodeURIComponent(amount)) };
+}
+
+/// Only the key: what the "Enviar" scanner needs when the QR has no amount.
+export const parseRemesaQr = (text) => parseCobro(String(text ?? '').startsWith(QR_PREFIX) ? text : '')?.key ?? null;
 
 /// SPEI "clave de rastreo"-like folio (simulated).
 export function makeFolio(date = new Date()) {

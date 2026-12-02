@@ -26,3 +26,18 @@ test('the recipient QR decodes back to the key with jsQR', async () => {
           }
   assert.equal(parseRemesaQr(jsQR(px, size, size)?.data), 'maria');
 });
+
+test('payment requests: QR and link carry the @username and an optional amount, and read back', async () => {
+  const { cobroQr, cobroLink, parseCobro } = await import('../src/chain.js');
+  assert.equal(cobroQr('maria'), 'remesa:maria');
+  assert.equal(cobroQr('maria', '100'), 'remesa:maria?monto=100');
+  assert.equal(cobroQr('maria', '0'), 'remesa:maria'); // no amount
+  assert.equal(cobroLink('maria', '99.5'), 'https://iris-remesas.dot.li/#pagar/maria/99.5');
+  assert.deepEqual(parseCobro('remesa:maria?monto=100'), { key: 'maria', amount: '100' });
+  assert.deepEqual(parseCobro('remesa:maria'), { key: 'maria', amount: '' });
+  assert.deepEqual(parseCobro('https://iris-remesas.dot.li/#pagar/maria/99.5'), { key: 'maria', amount: '99.5' });
+  assert.deepEqual(parseCobro('pagar/Maria'), { key: 'maria', amount: '' });
+  assert.deepEqual(parseCobro('remesa:maria?monto=abc'), { key: 'maria', amount: '' });
+  assert.equal(parseCobro('https://example.com'), null);
+  assert.equal(parseRemesaQr('remesa:maria?monto=100'), 'maria');
+});
