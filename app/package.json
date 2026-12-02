@@ -16,7 +16,8 @@
     "test": "node scripts/compile.mjs && node --test test/*.test.mjs",
     "demo": "node scripts/local.mjs",
     "cajeros": "node scripts/cashiers.mjs",
-    "precio": "node --env-file-if-exists=.env.precio scripts/precio.mjs"
+    "precio": "node --env-file-if-exists=.env.precio scripts/precio.mjs",
+    "aprobar": "node scripts/aprobar.mjs"
   },
   "dependencies": {
     "@fontsource/inter": "5.3.0",

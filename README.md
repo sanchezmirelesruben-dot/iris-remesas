@@ -64,6 +64,12 @@ La referencia local arranca en 17.00 MXN/USD. Para usar el dólar de hoy, ver la
 | 17 | Inicio → **Reglas públicas, números en vivo** | Abre Transparencia | Total enviado y entregado, ahorro de la comunidad, reglas del contrato, garantía de los cajeros y tiempo típico, todo leído del contrato |
 | 18 | Inicio (chip **México**) → **Envía dinero a EE. UU.** | $2,000 MXN → `@usuario` de la cuenta de EE. UU. → Enviar | Sentido inverso: SPEI de entrada, Zelle de salida; el robot de la demo mueve el envío en segundos |
 | 19 | Misma pantalla, sección **Te enviaron desde México** | "Sí, me llegó" | Quien recibe en EE. UU. confirma y la garantía pasa al cajero de EE. UU. |
+| 20 | Movimientos | Mira la lista, el **Resumen mensual** y un envío México → EE. UU. | Historial con los dos sentidos (cada uno en su moneda), gráfica de los últimos 6 meses con tabla y ahorro aproximado |
+| 21 | Revisa tu envío | Marca **Repetir cada mes** y confirma | Envíos programados: el día que toca, el inicio dice "Hoy toca enviar…" y abre el envío ya lleno |
+| 22 | Recibir → **Cobrar** | Pon un monto → Código QR o Enlace de cobro | Cobrar con QR o con un enlace (WhatsApp, compartir, copiar) que llena el @usuario y el monto |
+| 23 | Perfil → Seguridad | **Confirmar envíos con huella o rostro** | Candado extra con el sensor del teléfono (WebAuthn) antes de mandar dinero |
+| 24 | Inicio o Perfil → Idioma | **English** | Toda la app del usuario en inglés |
+| 25 | Pantalla de inicio | Cambia entre Claro y Oscuro | Fondo animado de la marca en los dos modos |
 
 ### Pruebas automáticas
 
@@ -72,7 +78,8 @@ cd app
 pnpm test
 ```
 
-64 pruebas: flujo completo en los dos sentidos, caducidad, reasignación, disputa, liberación a las 24 h, topes de
+72 pruebas: flujo completo en los dos sentidos, historial mezclado, Modo cajero (aprobación, registro y garantía),
+envíos programados, resumen mensual, traducción al inglés, enlaces de cobro, caducidad, reasignación, disputa, liberación a las 24 h, topes de
 margen, perfiles y usuarios únicos, privacidad de la CLABE (cifrada, nunca visible en la cadena ni en los
 eventos), CLABE y tarjeta reales (dígito verificador y banco), fotos, permisos de la Polkadot App, administrador
 del contrato, bot de precio, formato de montos, números de Transparencia, comparación con un envío tradicional
@@ -134,6 +141,7 @@ En la testnet nadie toca las pantallas de cajero: dos procesos hacen ese trabajo
 | Comando | Qué hace |
 |---|---|
 | `pnpm cajeros` | Robot de cajeros: confirma el Zelle, paga el SPEI (simulados) y, cada minuto, libera los envíos pagados que llevan 24 h sin confirmar, para que la garantía del cajero no se quede congelada. También atiende México → EE. UU. si existe `RemesaInversa` |
+| `pnpm aprobar 0x…` | Aprueba como cajero a una cuenta que lo pidió desde **Perfil → Modo cajero** (en `Remesa` y `RemesaInversa`). `--quitar` lo deshace; `--local` en la cadena local |
 | `pnpm cajeros --inversa` | Lo mismo, y si `public/testnet.json` todavía no tiene `RemesaInversa`, la despliega junto al `Remesa` actual (sin tocarlo) y registra a los cajeros |
 | `pnpm precio` | Bot de precio (sección 2) con el FIX real |
 
@@ -185,7 +193,12 @@ La app está publicada en **`iris-remesas.dot`** y usa el despliegue del equipo 
    `#` del enlace y nunca llegan al servidor.
 7. **Avisos → Activar**: notificaciones del teléfono cuando tu dinero avanza o te llega un envío.
 8. **Agregar otra cuenta** (en el inicio o en "Ya tienes una cuenta"): cada cuenta tiene su `@usuario`,
-   historial y cuenta bancaria; se cambia entre ellas con "Usar".
+   historial y cuenta bancaria; se cambia entre ellas con "Cambiar de cuenta". Al iniciar sesión, si la cuenta
+   en uso quedó sin registrar, la app vuelve sola a la tuya.
+9. **Perfil → Modo cajero**: cualquiera puede volverse cajero. Comparte tu dirección con el equipo
+   (`pnpm aprobar 0x…`), y luego eliges México (SPEI) o EE. UU. (Zelle), tu tipo de cambio, tu máximo y
+   depositas tu garantía de prueba desde el teléfono. Tus órdenes aparecen en la misma pantalla.
+10. **Perfil → Seguridad**: confirmar cada envío con huella o rostro. **Idioma**: Español / English.
 
 No necesitas PAS ni dinero real: el gas lo paga la Polkadot App con **PGAS** y el Zelle y el SPEI son
 simulados. Los cajeros los opera el robot del equipo (sección 3); si un envío no avanza, avísanos.
@@ -206,6 +219,9 @@ simulados. Los cajeros los opera el robot del equipo (sección 3); si un envío 
 | Varias cuentas por persona (índices del Product) | ✅ |
 | Notificaciones del teléfono (permiso `Notifications`) | Por verificar |
 | Envíos México → EE. UU. (`RemesaInversa` desplegada el 2 dic 2026) | Por verificar en el teléfono |
+| Enlace de cobro abierto desde otro teléfono (portal `dot.li`) | Por verificar |
+| Huella o rostro (WebAuthn dentro de la Polkadot App) | Por verificar |
+| Modo cajero firmando el dólar digital (`MockUSD`) desde el teléfono | Por verificar |
 
 Detalles técnicos: Product SDK 0.39.0, firma con el *pipeline* de extensiones 1 (gas en PGAS) y regreso
 automático al 0 si el Host no lo acepta, simulación antes de cada firma, un reintento automático (permiso de
@@ -246,6 +262,8 @@ que caduque.
   En el perfil se muestra oculta hasta que la tocas.
 - La única clave pública para recibir dinero es el `@usuario`.
 - Las llaves viven en la Polkadot App; Iris nunca las ve ni las guarda.
-- Los contactos y la copia de tu CLABE viven solo en tu dispositivo. Al cerrar sesión puedes borrarlos.
+- Los contactos, los envíos programados y la copia de tu CLABE viven solo en tu dispositivo. Al cerrar sesión
+  puedes borrarlos.
+- La huella o el rostro nunca salen del teléfono: Iris solo recibe un "sí, es la persona" del sensor.
 - La foto de perfil es pública: cualquiera que vea tu perfil puede verla.
 - El comprobante descargable viaja en el enlace después del `#`: el navegador no manda esa parte a GitHub Pages.

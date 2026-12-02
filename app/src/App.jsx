@@ -6,6 +6,10 @@ import { generatePrivateKey } from 'viem/accounts';
 import * as ch from './chain.js';
 import * as photo from './photo.js';
 import * as receipt from './receipt.js';
+import * as rec from './recurring.js';
+import * as bio from './biometric.js';
+import { monthlySummary } from './summary.js';
+import { LANGS, savedLang, setLang, tr } from './i18n.js';
 import { RECONNECT_CODES } from './permissions.js';
 import { THEMES, applyTheme, saveTheme, savedTheme } from './theme.js';
 
@@ -61,6 +65,9 @@ const ERROR_ES = {
   TooManyReservations: 'Tienes demasiadas reservas abiertas. Espera a que caduquen.',
   TooLate: 'Se acabó el tiempo para este paso.',
   TooManyAccounts: 'Ya tienes el máximo de cuentas en este dispositivo.',
+  BioFailed: 'No pudimos confirmar que eres tú con tu huella o rostro. El envío no se hizo: inténtalo de nuevo, o desactívalo en Perfil → Seguridad.',
+  BioUnavailable: 'Este teléfono no permite usar la huella o el rostro aquí.',
+  BioCancelled: 'Cancelaste la huella o el rostro. No se activó.',
   TooEarly: 'Todavía no se puede: falta tiempo.',
   NotAllowed: 'Esta cuenta no puede hacer este paso.',
   BadStatus: 'El envío ya cambió de estado.',
@@ -111,6 +118,15 @@ const STATUS_ES = {
   Expired: 'Caducado',
 };
 
+// Both directions in one history: a MX -> US transfer (RemesaInversa) has dir 'mx2us'. The sender pays in MXN and
+// the recipient gets USD, the other way around from US -> MX.
+const isInv = (t) => t?.dir === 'mx2us';
+/// What the sender paid, in its currency.
+const paidText = (t) => (isInv(t) ? ch.fmtMXN(t.amountMXN) : ch.fmtUSD(t.amountUSD));
+/// What the recipient gets, in its currency ('—' until it is known).
+const gotText = (t) => (isInv(t) ? (t.amountUSD ? ch.fmtUSD(t.amountUSD) : '—') : t.amountMXN ? ch.fmtMXN(t.amountMXN) : '—');
+const statusEs = (t) => (isInv(t) ? INV_STATUS_ES : STATUS_ES)[t.statusName] ?? t.statusName;
+
 // The user's own CLABE, for their screens only. On-chain it is encrypted (only cashiers can read it), so the app
 // keeps a copy on this device when the user types it; the demo browser can also decrypt it with the cashier key.
 const myClabeKey = (address) => `remesa.myclabe.${address}`;
@@ -148,7 +164,7 @@ const OPS = [
   ['cajeroMX', 'Cajero MX (SPEI)'],
   ['preparar', 'Preparar la demo'],
 ];
-const PAGES = new Set([...TABS.map(([k]) => k), ...OPS.map(([k]) => k), 'contactos', 'avisos', 'ayuda', 'transparencia', 'eeuu']);
+const PAGES = new Set([...TABS.map(([k]) => k), ...OPS.map(([k]) => k), 'contactos', 'avisos', 'ayuda', 'transparencia', 'eeuu', 'programados', 'cajero']);
 // Recipient picked on the home screen ("Envía de nuevo"); Enviar reads it once when it opens.
 let pendingRecipient = null;
 // Amount (USD) asked by a payment request ("#pagar/maria/100" or a QR with "?monto="); Enviar reads it once.
@@ -384,7 +400,13 @@ export default function App() {
     // The SDK gives a lowercase h160; viem reads checksummed addresses, and the screens compare them with ===.
     const me = getAddress(h.me.h160Address);
     const sign = (fn, args, target) => hostSend(h, fn, args, target);
-    return { ...base, addr: { ...base.addr, abuelita: me, nieta: me }, host: { abuelita: sign, nieta: sign } };
+    // The same account is also the person's cashier (Modo cajero): a phone has no demo cashier keys, so the cashier
+    // screens act on it.
+    return {
+      ...base,
+      addr: { ...base.addr, abuelita: me, nieta: me, cajeroUS: me, cajeroMX: me },
+      host: { abuelita: sign, nieta: sign, cajeroUS: sign, cajeroMX: sign },
+    };
   }, [cfg, hostRole, active]);
   const refresh = useCallback(() => setTick((t) => t + 1), []);
 
@@ -530,7 +552,7 @@ export default function App() {
       if (pendingCobro && target === HOST_PAGE[role]) target = `${HOST_PAGE.abuelita}/accion`; // pay the request
       const m = await import('./host.js');
       const had = host.conns[role]?.h;
-      let h = had ?? (await m.connectHost(cfg.remesa, readAccounts().current, cfg.inversa));
+      let h = had ?? (await m.connectHost(cfg.remesa, readAccounts().current, cfg.inversa, cfg.usd));
       if (!target.endsWith('/crear')) h = await registeredOrBack(m, h);
       if (h !== had) {
         keepConn(m, h);
@@ -557,7 +579,7 @@ export default function App() {
     run('Cambiando de cuenta', async () => {
       setInfo(null);
       const m = await import('./host.js');
-      const h = host.conns.abuelita?.h ?? (await m.connectHost(cfg.remesa, readAccounts().current, cfg.inversa));
+      const h = host.conns.abuelita?.h ?? (await m.connectHost(cfg.remesa, readAccounts().current, cfg.inversa, cfg.usd));
       const next = index === h.index ? h : await m.connectIndex(h, index);
       const a = readAccounts();
       LS.set(ACCOUNTS_KEY, { current: index, previous: null, list: [...new Set([...a.list, index])] });
@@ -571,7 +593,7 @@ export default function App() {
     run('Preparando tu cuenta nueva', async () => {
       setInfo(null);
       const m = await import('./host.js');
-      const h = host.conns.abuelita?.h ?? (await m.connectHost(cfg.remesa, readAccounts().current, cfg.inversa));
+      const h = host.conns.abuelita?.h ?? (await m.connectHost(cfg.remesa, readAccounts().current, cfg.inversa, cfg.usd));
       const base = ch.connect(cfg);
       const a = readAccounts();
       const known = new Set(a.list);
@@ -739,6 +761,7 @@ export default function App() {
       {infoBar}
       {readError && ready && <NetworkError cfg={cfg} error={readError} />}
       {hostPage && state && <PushWatcher ctx={ctx} me={c.addr.abuelita} />}
+      {hostPage && state && <RecurringReminders me={c.addr.abuelita} />}
 
       {page === 'demo' && (
         <main className="split">
@@ -774,6 +797,16 @@ export default function App() {
       {page === 'ayuda' && (
         <main key={screenKey} className={mainCls}>
           <AyudaPage ctx={ctx} />
+        </main>
+      )}
+      {page === 'cajero' && (
+        <main key={screenKey} className={mainCls}>
+          <CashierHub ctx={ctx} />
+        </main>
+      )}
+      {page === 'programados' && (
+        <main key={screenKey} className={mainCls}>
+          <Programados ctx={ctx} link={link} />
         </main>
       )}
       {page === 'eeuu' && (
@@ -908,6 +941,17 @@ function Transparencia({ ctx }) {
               <div className="row"><span>Reservas que caducaron (sin cobro)</span><span>{t.expired}</span></div>
               <div className="row"><span>En disputa</span><span>{t.disputed}</span></div>
             </div>
+            {t.inverse && t.inverse.total > 0 && (
+              <>
+                <h3 className="transp-sub">México → EE. UU.</h3>
+                <div className="card">
+                  <div className="row"><span>Envíos completados</span><strong>{t.inverse.completed}</strong></div>
+                  <div className="row"><span>Enviado desde México</span><span>{ch.fmtMXN(t.inverse.mxn)}</span></div>
+                  <div className="row"><span>Entregado en EE. UU.</span><span>{ch.fmtUSD(t.inverse.usd)}</span></div>
+                  <div className="row"><span>En curso ahora</span><span>{t.inverse.inProgress}</span></div>
+                </div>
+              </>
+            )}
             {contractUrl && (
               <a className="cta subtle" href={contractUrl} target="_blank" rel="noreferrer">
                 <span>
@@ -1071,7 +1115,10 @@ function EnviarUSA({ ctx, link }) {
   const refresh = () => setTick((x) => x + 1);
 
   const reserve = async () => {
-    const tx = await run('Reservando tu envío', () => ch.send(c, 'nieta', 'inversa', 'reserve', [key.trim().replace(/^@/, '').toLowerCase(), amountWei]));
+    const tx = await run('Reservando tu envío', async () => {
+      await bio.verifyBiometric(sender);
+      return ch.send(c, 'nieta', 'inversa', 'reserve', [key.trim().replace(/^@/, '').toLowerCase(), amountWei]);
+    });
     if (tx) {
       setStep('monto');
       setAmount('');
@@ -1571,6 +1618,20 @@ function Empty({ icon = 'inbox', title, hint, children }) {
 }
 
 /// Appearance picker (Automático / Claro / Oscuro), remembered on this device.
+/// Español / English (src/i18n.js). Switching reloads the app.
+function LanguagePicker() {
+  const lang = savedLang();
+  return (
+    <div className="theme-pick" role="radiogroup" aria-label="Idioma" translate="no">
+      {LANGS.map(([k, label]) => (
+        <button key={k} type="button" role="radio" aria-checked={lang === k} className={lang === k ? 'on' : ''} onClick={() => lang !== k && setLang(k)}>
+          {label}
+        </button>
+      ))}
+    </div>
+  );
+}
+
 function ThemePicker() {
   const [mode, setMode] = useState(savedTheme);
   useEffect(() => {
@@ -1782,11 +1843,12 @@ function CrearCuenta({ ctx, link, go }) {
         {ctx.accounts && <AccountSwitcher accounts={ctx.accounts} busy={ctx.busy} />}
       </div>
     );
+  // One column: the sign-up form, and under it the way back to an account this phone already has.
   return (
-    <>
+    <div className="stack">
       <Registro ctx={ctx} role="nieta" profile={p} hasClabe={state.hasBank} onDone={done} onCancel={() => go(link('inicio'))} />
       {ctx.accounts && <OtherAccounts ctx={ctx} />}
-    </>
+    </div>
   );
 }
 
@@ -1794,12 +1856,17 @@ function CrearCuenta({ ctx, link, go }) {
 function OtherAccounts({ ctx }) {
   const [open, setOpen] = useState(false);
   return (
-    <div className="screen other-accounts">
+    <div className="other-accounts">
       {open ? (
         <AccountSwitcher accounts={ctx.accounts} busy={ctx.busy} />
       ) : (
-        <button type="button" className="link" onClick={() => setOpen(true)}>
-          ¿Ya tienes una cuenta en este teléfono? Usa esa
+        <button type="button" className="other-accounts-btn" onClick={() => setOpen(true)}>
+          <Icon name="user" size={18} />
+          <span>
+            <strong>¿Ya tienes una cuenta en este teléfono?</strong>
+            <small>Toca aquí para usarla en lugar de crear otra.</small>
+          </span>
+          <Icon name="chevron" size={16} />
         </button>
       )}
     </div>
@@ -1907,6 +1974,7 @@ function HostHome({ state, busy, ready, session, profile, accounts, request, onP
           </button>
         )}
         <ThemePicker />
+        <LanguagePicker />
         <small className="muted center">build {__BUILD__}</small>
       </div>
     </main>
@@ -1978,11 +2046,11 @@ function Inicio({ ctx, roles, link, start, onExit }) {
   const [hidden, toggleHidden] = useHideBalance();
   const seen = new Set(LS.get(seenKey(me)) ?? []);
   const unread = list ? notificationsFor(list, me, (a) => a).filter((n) => !seen.has(notifSig(n))).length : 0;
-  const incoming = rows.find((t) => t.recipient === me && ['Reserved', 'Assigned'].includes(t.statusName));
+  const incoming = rows.find((t) => !isInv(t) && t.recipient === me && ['Reserved', 'Assigned'].includes(t.statusName));
   // Unique recent recipients, for one-tap "send again".
-  const recent = [...new Map(rows.filter((t) => t.sender === me).map((t) => [t.recipient, t])).keys()].slice(0, 4);
+  const recent = [...new Map(rows.filter((t) => !isInv(t) && t.sender === me).map((t) => [t.recipient, t])).keys()].slice(0, 4);
   const sentMonth = rows
-    .filter((t) => t.sender === me && t.statusName !== 'Expired' && new Date(Number(t.createdAt) * 1000).getMonth() === new Date().getMonth())
+    .filter((t) => !isInv(t) && t.sender === me && t.statusName !== 'Expired' && new Date(Number(t.createdAt) * 1000).getMonth() === new Date().getMonth())
     .reduce((s, t) => s + t.amountUSD, 0n);
 
   const sendTo = (username) => {
@@ -2116,6 +2184,20 @@ function Inicio({ ctx, roles, link, start, onExit }) {
           <Icon name="chevron" size={18} />
         </a>
       )}
+      {sender && <RecurringDue owner={me} link={link} />}
+      {sender && (
+        <a className="cta subtle transparency-cta" href={`#${link('programados')}`}>
+          <span className="quick-icon">
+            <Icon name="bell" />
+          </span>
+          <span>
+            <strong>Envíos programados</strong>
+            <small>Tu envío de cada mes, listo el día que elijas.</small>
+          </span>
+          <Icon name="chevron" size={18} />
+        </a>
+      )}
+
       <a className="cta subtle transparency-cta" href={`#${link('transparencia')}`}>
         <span className="quick-icon">
           <Icon name="shield" />
@@ -2160,7 +2242,7 @@ function Inicio({ ctx, roles, link, start, onExit }) {
         )}
         <ul className="moves">
           {rows.slice(0, 3).map((t) => (
-            <MoveItem key={String(t.id)} t={t} me={me} name={name} href={`#${link('movimientos')}/${t.id}`} />
+            <MoveItem key={ch.moveKey(t)} t={t} me={me} name={name} href={`#${link('movimientos')}/${ch.moveKey(t)}`} />
           ))}
         </ul>
       </section>
@@ -2485,6 +2567,8 @@ const QUICK_AMOUNTS = ['50', '100', '200', '500'];
 function Enviar({ ctx, link, step: routeStep, goStep }) {
   const { c, state, busy, run, now } = ctx;
   const book = useContacts(c.addr.abuelita);
+  const recurring = useRecurring(c.addr.abuelita);
+  const [repeat, setRepeat] = useState(false);
   const [localStep, setLocalStep] = useState('monto');
   const [key, setKey] = useState(() => {
     const picked = pendingRecipient;
@@ -2584,8 +2668,16 @@ function Enviar({ ctx, link, step: routeStep, goStep }) {
 
   const send = async () => {
     setConfirming(false);
-    const hash = await run('Enviando tu dinero', () => ch.send(c, 'abuelita', 'remesa', 'reserve', [key, amountWei]));
-    if (hash) haptic([15, 60, 25]);
+    const hash = await run('Enviando tu dinero', async () => {
+      await bio.verifyBiometric(c.addr.abuelita); // only if "Confirmar con huella o rostro" is on
+      return ch.send(c, 'abuelita', 'remesa', 'reserve', [key, amountWei]);
+    });
+    if (!hash) return;
+    haptic([15, 60, 25]);
+    // Monthly transfers: this one counts for this month, and "Repetir cada mes" adds it.
+    let list = rec.markDone(recurring.list, key);
+    if (repeat) list = rec.addRecurring(list, { key, amount, day: rec.dayFor() });
+    recurring.save(list);
   };
 
   return (
@@ -2816,6 +2908,17 @@ function Enviar({ ctx, link, step: routeStep, goStep }) {
               <Icon name="shield" size={18} />
               <span>Al confirmar, tu tipo de cambio queda <strong>garantizado por 15 minutos</strong> y la garantía del cajero se aparta en el contrato.</span>
             </div>
+            <label className="check-row repeat-row">
+              <input type="checkbox" checked={repeat || recurring.list.some((x) => x.key === key)} disabled={recurring.list.some((x) => x.key === key)} onChange={(e) => setRepeat(e.target.checked)} />
+              <span>
+                <strong>Repetir cada mes</strong>
+                <small className="muted">
+                  {recurring.list.some((x) => x.key === key)
+                    ? `Ya lo tienes programado: te recordamos el día ${recurring.list.find((x) => x.key === key).day}.`
+                    : `Te recordamos el día ${rec.dayFor()} de cada mes con el envío ya listo. Siempre confirmas tú.`}
+                </small>
+              </span>
+            </label>
             <button type="button" className="primary pay big-btn" disabled={!!busy} onClick={() => (haptic(8), setConfirming(true))}>
               Enviar {ch.fmtUSD(amountWei)}
             </button>
@@ -3314,6 +3417,162 @@ function CashierCard({ ctx, role, name, k, rateLabel }) {
   );
 }
 
+// ---------- Modo cajero (Polkadot App): the person's own account as a cashier ----------
+// Approval -> register (side, rate, max, payment details) -> collateral -> the cashier screens above, signed with
+// the person's Product account (c.addr.cajeroUS / cajeroMX are that account inside the Polkadot App).
+
+function CashierHub({ ctx }) {
+  const { c, state } = ctx;
+  const me = c.addr.cajeroUS;
+  const [approved, setApproved] = useState(null);
+  const [copied, setCopied] = useState(false);
+  useEffect(() => {
+    let alive = true;
+    ch.isApprovedCashier(c, me)
+      .then((ok) => alive && setApproved(ok))
+      .catch(() => alive && setApproved(false));
+    return () => {
+      alive = false;
+    };
+  }, [c, me, state.us?.registered]);
+  const k = state.us; // this account's cashier record (one address, one side)
+
+  if (k?.registered) {
+    return (
+      <div className="stack">
+        <CashierActive ctx={ctx} k={k} />
+        {k.kind === 0 ? <CajeroUS ctx={ctx} /> : <CajeroMX ctx={ctx} />}
+      </div>
+    );
+  }
+  if (approved === null)
+    return (
+      <div className="screen">
+        <Skeleton rows={3} />
+      </div>
+    );
+  if (!approved) {
+    const copy = () =>
+      navigator.clipboard
+        ?.writeText(me)
+        .then(() => (setCopied(true), setTimeout(() => setCopied(false), 1500)))
+        .catch(() => {});
+    return (
+      <div className="screen">
+        <h2>Modo cajero</h2>
+        <p className="muted">
+          Los cajeros son personas de la comunidad con cuenta de banco. Dejan una garantía en dólar digital dentro del contrato, publican su tipo de cambio y ganan el
+          margen. Si fallan, su garantía responde.
+        </p>
+        <div className="card">
+          <strong>1. Pide tu aprobación</strong>
+          <small className="muted">
+            Antes de atender, el administrador de la red aprueba tu cuenta (hoy el equipo de Iris; en el futuro, Proof of Personhood u OpenGov). Comparte esta dirección:
+          </small>
+          <button type="button" className="link mono" onClick={copy}>
+            {copied ? 'Copiada ✔' : me}
+          </button>
+        </div>
+        <div className="card muted-card">
+          <strong>2. Regístrate y deja tu garantía</strong>
+          <small className="muted">Cuando te aprueben, aquí eliges si atiendes en EE. UU. o en México, tu tipo de cambio y tu máximo por envío.</small>
+        </div>
+      </div>
+    );
+  }
+  return <CashierSignup ctx={ctx} />;
+}
+
+/// Approved, not registered yet: side, rate, max per transfer and payment details; then the collateral.
+function CashierSignup({ ctx }) {
+  const { c, state, busy, run } = ctx;
+  const [kind, setKind] = useState(1);
+  const ref = state.referenceRate ?? 0n;
+  const floor = (ref * (10_000n - BigInt(state.maxSpreadBps ?? 150n))) / 10_000n;
+  const suggested = kind === 0 ? 995_000n : state.market?.mx?.rate || floor;
+  const [rate, setRate] = useState('');
+  const [max, setMax] = useState('500');
+  const [info, setInfo] = useState('');
+  const [step, setStep] = useState(null);
+  const rateText = rate || ch.fmtRate(suggested);
+  let rateWei = 0n;
+  try {
+    rateWei = ch.parseUnits(rateText || '0', 6);
+  } catch {}
+  const maxWei = parseAmount(max);
+  const low = kind === 0 ? rateWei < (ch.RATE_SCALE * (10_000n - BigInt(state.maxSpreadBps ?? 150n))) / 10_000n : rateWei < floor;
+  const ok = rateWei > 0n && maxWei && info.trim().length >= 3;
+  const submit = async (e) => {
+    e.preventDefault();
+    if (!ok || busy) return;
+    await run('Registrándote como cajero', async () => {
+      setStep('Registrándote…');
+      await ch.send(c, 'cajeroUS', 'remesa', 'registerCashier', [kind, rateWei, maxWei, info.trim()]);
+      await ch.setCashierMax(c, 'cajeroUS', maxWei, setStep); // deposits the collateral that covers the max
+    });
+    setStep(null);
+  };
+  return (
+    <form className="screen" onSubmit={submit}>
+      <h2>Regístrate como cajero</h2>
+      <p className="ok">✔ Tu cuenta está aprobada.</p>
+      <div className="chips" role="tablist" aria-label="Dónde atiendes">
+        {[
+          [1, 'En México (SPEI)'],
+          [0, 'En EE. UU. (Zelle)'],
+        ].map(([k, label]) => (
+          <button key={k} type="button" role="tab" aria-selected={kind === k} className={kind === k ? 'on' : ''} onClick={() => (setKind(k), setRate(''))}>
+            {label}
+          </button>
+        ))}
+      </div>
+      <label>
+        {kind === 0 ? 'Dólar digital que entregas por cada dólar de Zelle' : 'Pesos que pagas por cada dólar digital'}
+        <input inputMode="decimal" value={rateText} onChange={(e) => setRate(e.target.value.replace(/[^\d.]/g, ''))} />
+      </label>
+      {ref > 0n && kind === 1 && (
+        <small className={low ? 'bad' : 'muted'}>
+          Referencia Banxico: {ch.fmtFx(ref)}. El contrato solo te asigna envíos desde {ch.fmtFx(floor)} hacia arriba.
+        </small>
+      )}
+      {kind === 0 && low && <small className="bad">Con ese tipo el contrato no te asignará envíos (mínimo 0.985).</small>}
+      <label>
+        Máximo por envío (USD)
+        <input inputMode="decimal" value={max} onChange={(e) => setMax(ch.cleanAmount(e.target.value))} />
+      </label>
+      <small className="muted">
+        Tu garantía debe cubrir tu máximo: se depositarán {maxWei ? ch.fmtUSD(maxWei) : '—'} en dólar digital de prueba <Simulado />.
+      </small>
+      <label>
+        {kind === 0 ? 'Tu Zelle (correo o teléfono)' : 'Tu banco para recibir SPEI'}
+        <input value={info} onChange={(e) => setInfo(e.target.value)} placeholder={kind === 0 ? 'ana@correo.com' : 'Banco · nombre del titular'} />
+      </label>
+      <small className="muted">Es público: quien te paga lo ve. Firmarás 5 veces en tu teléfono (registro, dólar digital de prueba, permiso, garantía y tu máximo).</small>
+      {step && <Loader label={step} />}
+      <button type="submit" className="primary big-btn" disabled={!ok || !!busy}>
+        Registrarme y dejar mi garantía
+      </button>
+    </form>
+  );
+}
+
+/// Registered: on/off switch (an inactive cashier gets no new transfers).
+function CashierActive({ ctx, k }) {
+  const { c, busy, run } = ctx;
+  return (
+    <div className="screen cashier-status">
+      <div className="card-head">
+        <strong>Modo cajero · {k.kind === 0 ? 'EE. UU. (Zelle)' : 'México (SPEI)'}</strong>
+        <span className={k.active ? 'ok' : 'bad'}>{k.active ? '● atendiendo' : '● en pausa'}</span>
+      </div>
+      <small className="muted">{k.active ? 'El contrato te puede asignar envíos nuevos.' : 'No recibirás envíos nuevos hasta que vuelvas a activarte.'}</small>
+      <button type="button" disabled={!!busy} onClick={() => run(k.active ? 'Pausando' : 'Activando', () => ch.send(c, 'cajeroUS', 'remesa', 'setActive', [!k.active]))}>
+        {k.active ? 'Pausar' : 'Volver a atender'}
+      </button>
+    </div>
+  );
+}
+
 // ---------- Recibido (recipient) ----------
 
 // ---------- movements (dashboard) and tickets ----------
@@ -3342,9 +3601,10 @@ function useNames(c, addresses) {
 
 /// How a transfer looks from one account: direction, who is on the other side, and the amount that matters to them.
 function perspective(t, me) {
-  if (t.sender === me) return { dir: 'out', icon: '↑', other: t.recipient, verb: 'Enviaste a', label: 'Envío', amount: `−${ch.fmtUSD(t.amountUSD)}` };
-  if (t.recipient === me) return { dir: 'in', icon: '↓', other: t.sender, verb: 'Recibiste de', label: 'Recibido', amount: t.amountMXN ? `+${ch.fmtMXN(t.amountMXN)}` : '—' };
-  return { dir: 'cashier', icon: '⇄', other: t.sender, verb: 'Atendiste envío de', label: 'Atendido', amount: ch.fmtUSD(t.amountUSD) };
+  const inv = isInv(t);
+  if (t.sender === me) return { dir: 'out', icon: '↑', other: t.recipient, verb: 'Enviaste a', label: inv ? 'Envío a EE. UU.' : 'Envío', amount: `−${paidText(t)}` };
+  if (t.recipient === me) return { dir: 'in', icon: '↓', other: t.sender, verb: 'Recibiste de', label: inv ? 'Desde México' : 'Recibido', amount: gotText(t) === '—' ? '—' : `+${gotText(t)}` };
+  return { dir: 'cashier', icon: '⇄', other: t.sender, verb: 'Atendiste envío de', label: 'Atendido', amount: paidText(t) };
 }
 
 function MoveItem({ t, me, name, href }) {
@@ -3363,7 +3623,7 @@ function MoveItem({ t, me, name, href }) {
         </span>
         <span className="move-side">
           <Money text={p.amount} className={`move-amount${p.dir === 'in' ? ' ok' : ''}`} />
-          <span className={`st ${t.statusName}`}>{STATUS_ES[t.statusName]}</span>
+          <span className={`st ${t.statusName}`}>{statusEs(t)}</span>
         </span>
       </a>
     </li>
@@ -3380,7 +3640,7 @@ function Movimientos({ ctx, roles, ticketId, path }) {
   const list = useMovements(c, me, undefined, changes);
   const name = useNames(c, (list ?? []).flatMap((t) => [t.sender, t.recipient]));
 
-  if (ticketId) return <Ticket ctx={ctx} id={BigInt(ticketId)} me={me} />;
+  if (ticketId) return <Ticket ctx={ctx} id={BigInt(ticketId.replace(/^i/, ''))} inverse={ticketId.startsWith('i')} me={me} />;
 
   const picker = roles.length > 1 && (
     <div className="chips scroll" role="tablist" aria-label="Cuenta">
@@ -3393,8 +3653,12 @@ function Movimientos({ ctx, roles, ticketId, path }) {
   );
 
   const rows = list ?? [];
-  const sentUSD = rows.filter((t) => t.sender === me && t.statusName !== 'Expired').reduce((s, t) => s + t.amountUSD, 0n);
-  const gotMXN = rows.filter((t) => t.recipient === me && ['Paid', 'Confirmed'].includes(t.statusName)).reduce((s, t) => s + t.amountMXN, 0n);
+  const fwd = rows.filter((t) => !isInv(t));
+  const inv = rows.filter(isInv);
+  const sentUSD = fwd.filter((t) => t.sender === me && t.statusName !== 'Expired').reduce((s, t) => s + t.amountUSD, 0n);
+  const gotMXN = fwd.filter((t) => t.recipient === me && ['Paid', 'Confirmed'].includes(t.statusName)).reduce((s, t) => s + t.amountMXN, 0n);
+  const invSentMXN = inv.filter((t) => t.sender === me && t.statusName !== 'Expired').reduce((s, t) => s + t.amountMXN, 0n);
+  const invGotUSD = inv.filter((t) => t.recipient === me && ['Paid', 'Confirmed'].includes(t.statusName)).reduce((s, t) => s + t.amountUSD, 0n);
   const active = rows.filter((t) => ACTIVE.includes(t.statusName)).length;
   const done = rows.filter((t) => DONE.includes(t.statusName)).length;
   const shown = rows.filter((t) =>
@@ -3424,6 +3688,12 @@ function Movimientos({ ctx, roles, ticketId, path }) {
             <strong>{done}</strong>
           </div>
         </div>
+        {rows.length > 0 && <MonthlySummary rows={rows} me={me} state={state} />}
+        {inv.length > 0 && (
+          <small className="muted inv-totals">
+            México → EE. UU.: {[invSentMXN > 0n && `enviaste ${ch.fmtMXN(invSentMXN)}`, invGotUSD > 0n && `recibiste ${ch.fmtUSD(invGotUSD)}`].filter(Boolean).join(' · ') || 'sin movimientos completados'}
+          </small>
+        )}
         <div className="chips scroll">
           {[
             ['all', 'Todos'],
@@ -3440,7 +3710,7 @@ function Movimientos({ ctx, roles, ticketId, path }) {
         {list && shown.length === 0 && (rows.length ? <Empty icon="list" title="Nada en este filtro" hint="Prueba con «Todos»." /> : <Empty icon="inbox" title="Aún no tienes movimientos" hint="Aquí verás cada envío con su comprobante." />)}
         <ul className="moves">
           {shown.map((t) => (
-            <MoveItem key={String(t.id)} t={t} me={me} name={name} href={`#${path}/${t.id}`} />
+            <MoveItem key={ch.moveKey(t)} t={t} me={me} name={name} href={`#${path}/${ch.moveKey(t)}`} />
           ))}
         </ul>
         <small className="muted">Este historial se lee directo del contrato: nadie puede borrarlo ni cambiarlo.</small>
@@ -3449,8 +3719,100 @@ function Movimientos({ ctx, roles, ticketId, path }) {
   );
 }
 
+/// "Resumen mensual": one bar per month (the last 6) for what the account sent, or what it received if it only
+/// receives. Tap a bar to see that month; "Ver tabla" lists every month. Single series: no legend, the title names it.
+function MonthlySummary({ rows, me, state }) {
+  const months = monthlySummary(rows, me, { referenceRate: state.referenceRate, maxSpreadBps: state.maxSpreadBps });
+  const sends = months.some((m) => m.sentUSD > 0n);
+  const value = (m) => (sends ? m.sentUSD : m.gotMXN);
+  const fmt = (v) => (sends ? ch.fmtUSD(v) : ch.fmtMXN(v));
+  const [pick, setPick] = useState(months.length - 1);
+  const [table, setTable] = useState(false);
+  const max = months.reduce((a, m) => (value(m) > a ? value(m) : a), 0n);
+  const m = months[pick];
+  const pct = (v) => (max > 0n ? Math.max(v > 0n ? 4 : 0, Number((v * 1000n) / max) / 10) : 0);
+  return (
+    <div className="card monthly">
+      <div className="card-head">
+        <strong>Resumen mensual</strong>
+        <button type="button" className="link small" onClick={() => setTable(!table)}>
+          {table ? 'Ver gráfica' : 'Ver tabla'}
+        </button>
+      </div>
+      <small className="muted">{sends ? 'Enviado por mes (USD)' : 'Recibido por mes (MXN)'}</small>
+      {!table && (
+        <div className="bars" role="list">
+          {months.map((x, i) => (
+            <button
+              key={x.key}
+              type="button"
+              role="listitem"
+              className={`bar-col${i === pick ? ' on' : ''}`}
+              onClick={() => setPick(i)}
+              aria-label={`${x.label} ${x.year}: ${fmt(value(x))}`}
+              title={`${x.label} ${x.year}: ${fmt(value(x))}`}
+            >
+              <span className="bar-track">
+                <span className="mbar" style={{ height: `${pct(value(x))}%` }} />
+              </span>
+              <small>{x.label}</small>
+            </button>
+          ))}
+        </div>
+      )}
+      {!table && m && (
+        <div className="month-detail">
+          <div className="row">
+            <span>
+              {m.label} {m.year}
+            </span>
+            <strong>{fmt(value(m))}</strong>
+          </div>
+          {sends && m.gotMXN > 0n && <div className="row"><span>Recibido</span><span>{ch.fmtMXN(m.gotMXN)}</span></div>}
+          {!sends && m.sentUSD > 0n && <div className="row"><span>Enviado</span><span>{ch.fmtUSD(m.sentUSD)}</span></div>}
+          {m.invSentMXN > 0n && <div className="row"><span>Enviado a EE. UU.</span><span>{ch.fmtMXN(m.invSentMXN)}</span></div>}
+          {m.invGotUSD > 0n && <div className="row"><span>Recibido desde México</span><span>{ch.fmtUSD(m.invGotUSD)}</span></div>}
+          <div className="row"><span>Movimientos</span><span>{m.count}</span></div>
+          {m.saving[1] > 0n && (
+            <div className="row">
+              <span>Ahorro aprox.</span>
+              <span className="ok">
+                {ch.fmtUSD(m.saving[0]).replace(' USD', '')} – {ch.fmtUSD(m.saving[1])}
+              </span>
+            </div>
+          )}
+        </div>
+      )}
+      {table && (
+        <table className="month-table">
+          <thead>
+            <tr>
+              <th>Mes</th>
+              <th>Enviado</th>
+              <th>Recibido</th>
+              <th>Ahorro aprox.</th>
+            </tr>
+          </thead>
+          <tbody>
+            {[...months].reverse().map((x) => (
+              <tr key={x.key}>
+                <td>
+                  {x.label} {x.year}
+                </td>
+                <td>{[x.sentUSD > 0n && ch.fmtUSD(x.sentUSD), x.invSentMXN > 0n && ch.fmtMXN(x.invSentMXN)].filter(Boolean).join(' + ') || '—'}</td>
+                <td>{[x.gotMXN > 0n && ch.fmtMXN(x.gotMXN), x.invGotUSD > 0n && ch.fmtUSD(x.invGotUSD)].filter(Boolean).join(' + ') || '—'}</td>
+                <td>{x.saving[1] > 0n ? ch.fmtUSD(x.saving[1]) : '—'}</td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      )}
+    </div>
+  );
+}
+
 /// One transfer as a ticket: amounts, people, folio and every step with the transaction that proves it.
-function Ticket({ ctx, id, me }) {
+function Ticket({ ctx, id, inverse = false, me }) {
   const { c, state } = ctx;
   const [t, setT] = useState(null);
   const [error, setError] = useState(null);
@@ -3458,16 +3820,23 @@ function Ticket({ ctx, id, me }) {
   const [copied, setCopied] = useState(false);
   const [saving, setSaving] = useState(false);
   const [preview, setPreview] = useState(null); // receipt image shown big when the device cannot save it directly
-  const live = state.transfers.find((x) => x.id === id)?.status;
+  // US -> MX transfers change with the shared poll; MX -> US ones are polled here while they are moving.
+  const [beat, setBeat] = useState(0);
+  const live = inverse ? beat : state.transfers.find((x) => x.id === id)?.status;
+  useEffect(() => {
+    if (!inverse || ['Confirmed', 'Expired', 'Disputed'].includes(t?.statusName)) return;
+    const timer = setInterval(() => setBeat((b) => b + 1), 5000);
+    return () => clearInterval(timer);
+  }, [inverse, t?.statusName]);
   useEffect(() => {
     let alive = true;
-    ch.getTicket(c, id)
+    ch.getTicket(c, id, { inverse })
       .then((x) => alive && setT(x))
       .catch((e) => alive && setError(ch.errorText(e)));
     return () => {
       alive = false;
     };
-  }, [c, id, live]);
+  }, [c, id, inverse, live]);
   const name = useNames(c, t ? [t.sender, t.recipient, t.cashierUS, t.cashierMX] : []);
   const proof = t?.steps.at(-1)?.txHash;
   useEffect(() => {
@@ -3490,11 +3859,11 @@ function Ticket({ ctx, id, me }) {
   const summary = [
     `Ticket Iris #${t.id}`,
     `${name(t.sender)} → ${name(t.recipient)}`,
-    `Enviado: ${ch.fmtUSD(t.amountUSD)}`,
-    `Recibe: ${t.amountMXN ? ch.fmtMXN(t.amountMXN) : '—'}`,
+    `Enviado: ${paidText(t)}`,
+    `Recibe: ${gotText(t)}`,
     `Comisión: $0.00`,
-    t.folio && `Folio SPEI: ${t.folio}`,
-    `Estado: ${STATUS_ES[t.statusName]}`,
+    t.folio && `${isInv(t) ? 'Confirmación Zelle' : 'Folio SPEI'}: ${t.folio}`,
+    `Estado: ${statusEs(t)}`,
     proof && `Comprobante: ${ctx.txUrl(proof) ?? proof}`,
   ]
     .filter(Boolean)
@@ -3531,11 +3900,13 @@ function Ticket({ ctx, id, me }) {
   return (
     <div className="screen ticket">
       <div className="ticket-head">
-        <small className="muted">Ticket · envío #{String(t.id)}</small>
-        <span className={`st ${t.statusName}`}>{STATUS_ES[t.statusName]}</span>
+        <small className="muted">
+          Ticket · {isInv(t) ? 'México → EE. UU.' : 'envío'} #{String(t.id)}
+        </small>
+        <span className={`st ${t.statusName}`}>{statusEs(t)}</span>
       </div>
       <div className="ticket-amount">
-        <Money text={t.amountMXN ? ch.fmtMXN(t.amountMXN) : ch.fmtUSD(t.amountUSD)} />
+        <Money text={gotText(t) === '—' ? paidText(t) : gotText(t)} />
       </div>
       <small className="muted">
         {p.verb} {name(p.other)}
@@ -3544,13 +3915,13 @@ function Ticket({ ctx, id, me }) {
       <div className="card">
         <div className="row"><span>Envía</span><strong>{name(t.sender)}</strong></div>
         <div className="row"><span>Recibe</span><strong>{name(t.recipient)}</strong></div>
-        <div className="row"><span>Monto enviado</span><span>{ch.fmtUSD(t.amountUSD)}</span></div>
+        <div className="row"><span>Monto enviado</span><span>{paidText(t)}</span></div>
         <div className="row"><span>Dólar digital</span><span>{ch.fmtUSD(t.usdtAmount)}</span></div>
         <div className="row"><span>Tipo de cambio</span><span>{rate ? `1 USD = ${ch.fmtFx(rate)} MXN` : '—'}</span></div>
         <div className="row"><span>Comisión</span><span className="ok">$0.00</span></div>
-        <div className="row"><span>Cajera US</span><span>{name(t.cashierUS)}</span></div>
-        <div className="row"><span>Cajero MX</span><span>{name(t.cashierMX)}</span></div>
-        {t.folio && <div className="row"><span>Folio SPEI</span><span className="mono">{t.folio}</span></div>}
+        <div className="row"><span>{isInv(t) ? 'Cajero EE. UU.' : 'Cajera US'}</span><span>{t.cashierUS === ZERO ? '—' : name(t.cashierUS)}</span></div>
+        <div className="row"><span>{isInv(t) ? 'Cajero México' : 'Cajero MX'}</span><span>{t.cashierMX === ZERO ? '—' : name(t.cashierMX)}</span></div>
+        {t.folio && <div className="row"><span>{isInv(t) ? 'Confirmación Zelle' : 'Folio SPEI'}</span><span className="mono">{t.folio}</span></div>}
         <div className="row"><span>Creado</span><span>{fmtDate(t.createdAt)}</span></div>
         {t.paidAt > 0n && <div className="row"><span>Pagado</span><span>{fmtDate(t.paidAt)}</span></div>}
       </div>
@@ -3559,7 +3930,7 @@ function Ticket({ ctx, id, me }) {
       <ol className="timeline">
         {t.steps.map((s, i) => (
           <li key={i}>
-            <strong>{ch.TICKET_STEPS.find(([e]) => e === s.event)?.[1] ?? 'Cajero reasignado'}</strong>
+            <strong>{s.label}</strong>
             <small className="muted">
               {fmtDate(s.time)} · bloque {String(s.block)}
             </small>
@@ -3637,6 +4008,112 @@ function ReceiptPreview({ ctx, src, data, fileName, onClose }) {
           </button>
         </div>
       </div>
+    </div>
+  );
+}
+
+// ---------- monthly transfers ("Envíos programados", src/recurring.js) ----------
+
+function useRecurring(owner) {
+  const [list, setList] = useState(() => LS.get(rec.recurringKey(owner)) ?? []);
+  useEffect(() => setList(LS.get(rec.recurringKey(owner)) ?? []), [owner]);
+  return {
+    list,
+    save: (next) => {
+      setList(next);
+      LS.set(rec.recurringKey(owner), next);
+    },
+  };
+}
+
+/// Opens the send form with this monthly transfer filled in.
+const startRecurring = (item, link) => {
+  pendingRecipient = item.key;
+  pendingAmount = item.amount;
+  location.hash = link('enviar');
+};
+
+/// Home: "Hoy toca enviar…" for each monthly transfer that is due.
+function RecurringDue({ owner, link }) {
+  const { list } = useRecurring(owner);
+  const due = list.filter((x) => rec.isDue(x));
+  if (!due.length) return null;
+  return due.map((x) => (
+    <div key={x.id} className="notice-soft with-icon recurring-due">
+      <Icon name="bell" size={18} />
+      <span>
+        Hoy toca enviar <strong>{ch.fmtUSD(ch.parseUnits(x.amount, 18))}</strong> a <strong>@{x.key}</strong>.
+      </span>
+      <button type="button" className="small-btn primary" onClick={() => startRecurring(x, link)}>
+        Enviar
+      </button>
+    </div>
+  ));
+}
+
+function Programados({ ctx, link }) {
+  const { c } = ctx;
+  const recurring = useRecurring(c.addr.abuelita);
+  const [confirmDel, setConfirmDel] = useState(null);
+  const setDay = (id, day) => recurring.save(recurring.list.map((x) => (x.id === id ? { ...x, day: Number(day) } : x)));
+  return (
+    <div className="screen">
+      <h2>Envíos programados</h2>
+      <p className="muted">
+        Cada mes, el día que elijas, te recordamos el envío y lo abrimos ya listo. Nada se envía solo: siempre confirmas y firmas tú. Se guardan solo en este
+        teléfono.
+      </p>
+      {recurring.list.length === 0 && (
+        <Empty icon="bell" title="Aún no tienes envíos programados" hint="Al revisar un envío, marca «Repetir cada mes».">
+          <a className="cta subtle" href={`#${link('enviar')}`}>
+            <span>
+              <strong>Hacer un envío</strong>
+              <small>Y marcar «Repetir cada mes» antes de confirmar.</small>
+            </span>
+            <Icon name="chevron" size={18} />
+          </a>
+        </Empty>
+      )}
+      <ul className="contact-list recurring-list">
+        {recurring.list.map((x) => (
+          <li key={x.id}>
+            <Avatar profile={{ name: x.key }} size={44} />
+            <span className="move-main">
+              <strong className="move-title">@{x.key}</strong>
+              <small className="muted">
+                <strong>{ch.fmtUSD(ch.parseUnits(x.amount, 18))}</strong> · día{' '}
+                <select value={x.day} onChange={(e) => setDay(x.id, e.target.value)} aria-label={`Día del mes para @${x.key}`}>
+                  {Array.from({ length: rec.MAX_DAY }, (_, i) => i + 1).map((d) => (
+                    <option key={d} value={d}>
+                      {d}
+                    </option>
+                  ))}
+                </select>{' '}
+                de cada mes · {rec.isDue(x) ? <span className="bad">toca hoy</span> : x.lastDone === rec.monthKey() ? 'este mes ya quedó' : 'pendiente'}
+              </small>
+            </span>
+            {confirmDel === x.id ? (
+              <span className="row-actions">
+                <button type="button" className="danger small-btn" onClick={() => (recurring.save(recurring.list.filter((y) => y.id !== x.id)), setConfirmDel(null))}>
+                  Borrar
+                </button>
+                <button type="button" className="small-btn" onClick={() => setConfirmDel(null)}>
+                  No
+                </button>
+              </span>
+            ) : (
+              <span className="row-actions">
+                <button type="button" className="primary small-btn" onClick={() => startRecurring(x, link)}>
+                  Enviar
+                </button>
+                <button type="button" className="icon-btn" aria-label={`Borrar el envío programado a @${x.key}`} title="Borrar" onClick={() => setConfirmDel(x.id)}>
+                  ✕
+                </button>
+              </span>
+            )}
+          </li>
+        ))}
+      </ul>
     </div>
   );
 }
@@ -3833,16 +4310,16 @@ function receiptOf(t, name, proofUrl) {
   const when = (s) => (s > 0n ? new Date(Number(s) * 1000).toLocaleString('es-MX') : '—');
   return {
     id: String(t.id),
-    headline: `${name(t.recipient)} recibe`,
-    amount: t.amountMXN ? ch.fmtMXN(t.amountMXN) : ch.fmtUSD(t.amountUSD),
-    status: STATUS_ES[t.statusName] ?? t.statusName,
+    headline: `${name(t.recipient)} recibe${isInv(t) ? ' en EE. UU.' : ''}`,
+    amount: gotText(t) === '—' ? paidText(t) : gotText(t),
+    status: statusEs(t),
     rows: [
       ['Envía', name(t.sender)],
       ['Recibe', name(t.recipient)],
-      ['Monto enviado', ch.fmtUSD(t.amountUSD)],
+      ['Monto enviado', paidText(t)],
       ['Tipo de cambio', rate ? `1 USD = ${ch.fmtFx(rate)} MXN` : '—'],
       ['Comisión', '$0.00'],
-      ['Folio SPEI (simulado)', t.folio || '—'],
+      [isInv(t) ? 'Confirmación Zelle (simulada)' : 'Folio SPEI (simulado)', t.folio || '—'],
       ['Creado', when(t.createdAt ?? 0n)],
       ['Pagado', when(t.paidAt ?? 0n)],
       ['Transacción', proofHash ? `${proofHash.slice(0, 10)}…${proofHash.slice(-8)}` : '—'],
@@ -3855,13 +4332,14 @@ function receiptOf(t, name, proofUrl) {
 function notificationsFor(rows, me, name) {
   const out = [];
   for (const t of rows) {
-    const amount = t.amountMXN ? ch.fmtMXN(t.amountMXN) : ch.fmtUSD(t.amountUSD);
+    const inv = isInv(t);
+    const amount = gotText(t) === '—' ? paidText(t) : gotText(t); // what the recipient gets
     if (t.recipient === me) {
-      if (['Paid', 'Confirmed'].includes(t.statusName)) out.push({ t, icon: 'receive', title: `Recibiste ${amount}`, body: `De ${name(t.sender)}` });
-      else if (['Reserved', 'Assigned'].includes(t.statusName)) out.push({ t, icon: 'bell', title: 'Te están enviando dinero', body: `${name(t.sender)} te envió ${ch.fmtUSD(t.amountUSD)}` });
+      if (['Paid', 'Confirmed'].includes(t.statusName)) out.push({ t, icon: 'receive', title: `Recibiste ${amount}`, body: `De ${name(t.sender)}${inv ? ' (desde México, por Zelle)' : ''}` });
+      else if (['Reserved', 'Assigned'].includes(t.statusName)) out.push({ t, icon: 'bell', title: 'Te están enviando dinero', body: `${name(t.sender)} te envió ${paidText(t)}` });
     } else if (t.sender === me) {
       const by = {
-        Reserved: ['send', 'Envío creado', 'Esperando confirmación de tu Zelle'],
+        Reserved: ['send', 'Envío creado', inv ? 'Esperando que el cajero confirme tu SPEI' : 'Esperando confirmación de tu Zelle'],
         Assigned: ['bolt', 'Tu dinero va en camino', `Para ${name(t.recipient)}`],
         Paid: ['receive', 'Depositado', `${name(t.recipient)} ya tiene ${amount}`],
         Confirmed: ['shield', 'Entregado', `${name(t.recipient)} confirmó que recibió ${amount}`],
@@ -3886,9 +4364,11 @@ const REMIND_BEFORE_RELEASE_S = 60 * 60; // the "confirma que te llegó" reminde
 /// notification for each new step. The first look only remembers what is there (no flood of old news).
 function PushWatcher({ ctx, me }) {
   const { c, state } = ctx;
-  const mine = state.transfers.filter((t) => t.sender === me || t.recipient === me);
+  // MX -> US transfers are polled only while notifications are on.
+  const inverse = useInverse(c, LS.get(PUSH_KEY) === true ? me : null, state, 0);
+  const mine = [...state.transfers, ...(inverse.data?.transfers ?? [])].filter((t) => t.sender === me || t.recipient === me);
   const name = useNames(c, mine.flatMap((t) => [t.sender, t.recipient]));
-  const sig = mine.map((t) => `${t.id}:${t.status}`).join(',');
+  const sig = mine.map((t) => `${ch.moveKey(t)}:${t.status}`).join(',');
   useEffect(() => {
     if (LS.get(PUSH_KEY) !== true || !me) return;
     const items = notificationsFor(mine, me, name).filter((n) => pushWorthy(n, me));
@@ -3900,13 +4380,33 @@ function PushWatcher({ ctx, me }) {
     if (!fresh.length) return;
     import('./host.js').then(async (m) => {
       for (const n of fresh) {
-        await m.pushNotification(`Iris · ${n.title}. ${n.body}`);
+        await m.pushNotification(`Iris · ${tr(n.title)}. ${tr(n.body)}`);
         // Money received: remind to confirm it before the contract releases it on its own.
         if (n.t.recipient === me && n.t.statusName === 'Paid' && n.t.paidAt > 0n) {
           const at = (Number(n.t.paidAt) + Number(ch.AUTO_RELEASE_SECONDS) - REMIND_BEFORE_RELEASE_S) * 1000;
-          if (at > Date.now()) await m.pushNotification('Iris · ¿Ya te llegó tu dinero? Confírmalo en Movimientos, o se liberará solo en 1 hora.', at);
+          if (at > Date.now()) await m.pushNotification(tr('Iris · ¿Ya te llegó tu dinero? Confírmalo en Movimientos, o se liberará solo en 1 hora.'), at);
         }
       }
+    });
+  }, [sig, me]);
+  return null;
+}
+
+/// With notifications on: one phone notification per monthly transfer and month, scheduled for its day at 9:00.
+function RecurringReminders({ me }) {
+  const { list, save } = useRecurring(me);
+  const sig = list.map((x) => `${x.id}:${x.day}:${x.lastDone}:${x.scheduledFor ?? ''}`).join(',');
+  useEffect(() => {
+    if (LS.get(PUSH_KEY) !== true || !list.length) return;
+    const todo = list.map((x) => [x, rec.nextDue(x)]).filter(([x, at]) => x.scheduledFor !== `${rec.monthKey(at)}:${x.day}`);
+    if (!todo.length) return;
+    import('./host.js').then(async (m) => {
+      const done = new Map();
+      for (const [x, at] of todo) {
+        const id = await m.pushNotification(`Iris · Hoy toca enviar ${ch.fmtUSD(ch.parseUnits(x.amount, 18))} a @${x.key}. Ábrelo y confírmalo.`, at.getTime());
+        if (id !== null) done.set(x.id, `${rec.monthKey(at)}:${x.day}`);
+      }
+      if (done.size) save(list.map((x) => (done.has(x.id) ? { ...x, scheduledFor: done.get(x.id) } : x)));
     });
   }, [sig, me]);
   return null;
@@ -3927,7 +4427,7 @@ function PushToggle({ ctx }) {
       if (ok) {
         LS.set(PUSH_KEY, true);
         setOn(true);
-        await m.pushNotification('Iris · Listo: te avisaremos cuando tu dinero avance o te llegue un envío.');
+        await m.pushNotification(tr('Iris · Listo: te avisaremos cuando tu dinero avance o te llegue un envío.'));
       } else
         setNote(ok === false ? 'Sin ese permiso no podemos avisarte. Puedes activarlo cuando quieras.' : 'Tu Polkadot App no permite notificaciones todavía.');
     } finally {
@@ -3967,7 +4467,7 @@ function forgetDevice(address) {
     } catch {}
   }
 }
-const notifSig = (n) => `${n.t.id}:${n.t.status}`;
+const notifSig = (n) => `${ch.moveKey(n.t)}:${n.t.status}`; // US -> MX keeps its old form ("12:3")
 
 function Avisos({ ctx, role, link }) {
   const { c, state } = ctx;
@@ -3991,7 +4491,7 @@ function Avisos({ ctx, role, link }) {
       <ul className="moves">
         {items.map((n) => (
           <li key={notifSig(n)}>
-            <a href={`#${link('movimientos')}/${n.t.id}`} className={`move${seen.has(notifSig(n)) ? '' : ' unread'}`}>
+            <a href={`#${link('movimientos')}/${ch.moveKey(n.t)}`} className={`move${seen.has(notifSig(n)) ? '' : ' unread'}`}>
               <span className={`move-icon ${n.icon === 'receive' ? 'in' : ''}`} aria-hidden="true">
                 <Icon name={n.icon} size={18} />
               </span>
@@ -4507,6 +5007,16 @@ function Perfil({ ctx, roles }) {
             <li>Cada movimiento de dinero lo apruebas tú en tu teléfono.</li>
           </ul>
         </div>
+        <Seguridad ctx={ctx} owner={address} label={`@${p.username}`} />
+        {ctx.inHost && (
+          <a className="cta subtle" href={`#${location.hash.slice(1).split('/')[0]}/cajero`}>
+            <span>
+              <strong>Modo cajero</strong>
+              <small>Atiende envíos de tu comunidad y gana el margen del tipo de cambio.</small>
+            </span>
+            <Icon name="chevron" size={18} />
+          </a>
+        )}
         <button onClick={() => setEditing(true)}>Editar perfil</button>
         <button type="button" className="danger" onClick={() => setAskLogout(true)}>
           Cerrar sesión
@@ -4588,12 +5098,66 @@ function LogoutDialog({ onLogout, onStay }) {
   );
 }
 
+/// Perfil → Seguridad: "Confirmar envíos con huella o rostro" (src/biometric.js).
+function Seguridad({ ctx, owner, label }) {
+  const [on, setOn] = useState(() => bio.biometricEnabled(owner));
+  const [can, setCan] = useState(null); // null: checking
+  const [msg, setMsg] = useState(null);
+  const [working, setWorking] = useState(false);
+  useEffect(() => {
+    bio.biometricAvailable().then(setCan);
+    setOn(bio.biometricEnabled(owner));
+  }, [owner]);
+  const toggle = async () => {
+    setMsg(null);
+    if (on) {
+      bio.disableBiometric(owner);
+      setOn(false);
+      return;
+    }
+    setWorking(true);
+    try {
+      // Inside the Polkadot App, ask the Host's own permission first (a "no" there stops here).
+      if (ctx.inHost) {
+        const m = await import('./host.js');
+        if ((await m.askDevicePermission('Biometrics')) === false) throw new Error('BioCancelled');
+      }
+      await bio.enableBiometric(owner, label);
+      setOn(true);
+      setMsg('Listo: antes de cada envío te pediremos tu huella o tu rostro.');
+    } catch (e) {
+      setMsg(ERROR_ES[ch.errorText(e)] ?? ERROR_ES.BioUnavailable);
+    } finally {
+      setWorking(false);
+    }
+  };
+  return (
+    <div className="card security">
+      <strong>Seguridad</strong>
+      <label className={`check-row repeat-row${can === false ? ' off' : ''}`}>
+        <input type="checkbox" checked={on} disabled={working || (can === false && !on)} onChange={toggle} />
+        <span>
+          <strong>Confirmar envíos con huella o rostro</strong>
+          <small className="muted">
+            {can === false && !on
+              ? 'Este teléfono no permite usarlos aquí. Cada envío se sigue aprobando en tu Polkadot App.'
+              : 'Antes de mandar dinero, tu teléfono te pide tu huella o tu rostro. Se queda solo en este teléfono.'}
+          </small>
+        </span>
+      </label>
+      {msg && <small className={on ? 'ok' : 'bad'}>{msg}</small>}
+    </div>
+  );
+}
+
 function Apariencia() {
   return (
     <div className="screen">
       <strong>Apariencia</strong>
       <ThemePicker />
       <small className="muted">Automático usa el mismo tema que tu teléfono o computadora.</small>
+      <strong>Idioma</strong>
+      <LanguagePicker />
     </div>
   );
 }

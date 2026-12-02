@@ -141,3 +141,22 @@ test('bestInverse picks the cheapest MX and the best-paying US cashier within th
   assert.equal(inverseRate(m), (20_200_000n * RATE_SCALE) / 990_000n);
   assert.equal(inverseRate({ mx: null, us: m.us }), 0n);
 });
+
+test('the history merges both directions, newest first, and keys tell them apart', async () => {
+  const { getMovements, moveKey, getTicket, summarizeInverse } = await import('../src/chain.js');
+  await send(c, 'abuelita', 'remesa', 'reserve', ['maria', mxn(10)]); // a US -> MX transfer to the same person
+  const rows = await getMovements(c, c.addr.nieta, { limit: 50 });
+  const inv = rows.filter((t) => t.dir === 'mx2us');
+  assert.ok(inv.length >= 3, 'MX -> US transfers of the sender are in the history');
+  assert.ok(rows.some((t) => t.dir !== 'mx2us'), 'US -> MX ones too');
+  for (let i = 1; i < rows.length; i++) assert.ok(rows[i - 1].createdAt >= rows[i].createdAt, 'newest first');
+  assert.equal(moveKey(inv[0]), `i${inv[0].id}`);
+  assert.equal(moveKey({ id: 7n }), '7');
+
+  const ticket = await getTicket(c, 1n, { inverse: true });
+  assert.deepEqual(ticket.steps.map((s) => s.label), ['Reservado', 'SPEI confirmado', 'Cajero EE. UU. asignado', 'Zelle enviado', 'Recibido']);
+
+  const sum = summarizeInverse(inv);
+  assert.equal(sum.completed, inv.filter((t) => ['Paid', 'Confirmed'].includes(t.statusName)).length);
+  assert.equal(sum.usd, inv.filter((t) => ['Paid', 'Confirmed'].includes(t.statusName)).reduce((a, t) => a + t.amountUSD, 0n));
+});

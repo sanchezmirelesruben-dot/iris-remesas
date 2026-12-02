@@ -44,7 +44,7 @@ export async function send(c, role, contract, functionName, args = []) {
   // Inside the Polkadot App this role signs with its Product account (see host.js).
   const host = c.host?.[role];
   if (host) {
-    if (contract !== 'remesa' && contract !== 'inversa') throw new Error(`${functionName}: solo Remesa se firma desde la Polkadot App`);
+    if (!['remesa', 'inversa', 'usd'].includes(contract)) throw new Error(`${functionName}: contrato ${contract} no se firma desde la Polkadot App`);
     return host(functionName, args, contract);
   }
   const { address, abi } =
@@ -609,6 +609,9 @@ export { parseUnits, formatUnits };
 
 /// Cashier changes the max amount per transfer. The contract only matches cashiers whose collateral covers
 /// their max, so if it falls short we top it up first (demo: MockUSD is minted; production: real stablecoins).
+/// Whether the network administrator approved this address as a cashier (Remesa.approved).
+export const isApprovedCashier = (c, address) => read(c, 'approved', [address]);
+
 export async function setCashierMax(c, role, newMax, log = console.log) {
   const k = await getCashier(c, c.addr[role]);
   if (k.collateral < newMax) {
@@ -626,8 +629,18 @@ export async function setCashierMax(c, role, newMax, log = console.log) {
 export async function getMovements(c, address, { limit = 50 } = {}) {
   const ids = await read(c, 'movementsOf', [address]);
   const recent = [...new Set(ids)].reverse().slice(0, limit); // a reassigned MX cashier may appear twice
-  return Promise.all(recent.map((id) => getTransfer(c, id)));
+  const out = await Promise.all(recent.map((id) => getTransfer(c, id)));
+  if (!c.cfg.inversa) return out;
+  // MX -> US transfers of the same account (RemesaInversa), merged newest first. If that contract cannot be read,
+  // the US -> MX history still shows.
+  const inv = await readInv(c, 'movementsOf', [address])
+    .then((ids2) => Promise.all([...new Set(ids2)].reverse().slice(0, limit).map((id) => getInverseTransfer(c, id))))
+    .catch(() => []);
+  return [...out, ...inv].sort((a, b) => Number(b.createdAt - a.createdAt)).slice(0, limit);
 }
+
+/// "12" for a US -> MX transfer, "i12" for a MX -> US one: how routes and lists tell them apart.
+export const moveKey = (t) => `${t.dir === 'mx2us' ? 'i' : ''}${t.id}`;
 
 // Every on-chain step of a transfer, in order, with the event that proves it.
 export const TICKET_STEPS = [
@@ -640,19 +653,38 @@ export const TICKET_STEPS = [
   ['Expired', 'Caducado'],
 ];
 
+// The same steps for MX -> US (RemesaInversa): the SPEI comes in first, the Zelle goes out last.
+export const INVERSE_TICKET_STEPS = [
+  ['Reserved', 'Reservado'],
+  ['Created', 'SPEI confirmado'],
+  ['Assigned', 'Cajero EE. UU. asignado'],
+  ['Paid', 'Zelle enviado'],
+  ['Confirmed', 'Recibido'],
+  ['Disputed', 'En disputa'],
+  ['Expired', 'Caducado'],
+];
+
 /// Ticket = the transfer + the block, time and tx hash of each step. Read from events, so it is the public record.
-export async function getTicket(c, id) {
-  const t = await getTransfer(c, id);
+/// inverse: a MX -> US transfer (RemesaInversa). Each step carries its label.
+export async function getTicket(c, id, { inverse = false } = {}) {
+  const t = inverse ? await getInverseTransfer(c, id) : await getTransfer(c, id);
+  const names = inverse ? INVERSE_TICKET_STEPS : TICKET_STEPS;
   const latest = await c.pub.getBlockNumber();
   const fromBlock = latest > 50_000n ? latest - 50_000n : 0n;
-  const logs = await c.pub.getContractEvents({ address: c.cfg.remesa, abi: Remesa.abi, args: { id }, fromBlock });
+  const logs = await c.pub.getContractEvents({
+    address: inverse ? c.cfg.inversa : c.cfg.remesa,
+    abi: inverse ? RemesaInversa.abi : Remesa.abi,
+    args: { id },
+    fromBlock,
+  });
   const blocks = new Map();
   for (const l of logs) if (!blocks.has(l.blockNumber)) blocks.set(l.blockNumber, c.pub.getBlock({ blockNumber: l.blockNumber }));
   const steps = [];
   for (const l of logs) {
-    if (!TICKET_STEPS.some(([e]) => e === l.eventName) && l.eventName !== 'Reassigned') continue;
+    const label = names.find(([e]) => e === l.eventName)?.[1] ?? (l.eventName === 'Reassigned' ? 'Cajero reasignado' : null);
+    if (!label) continue;
     const b = await blocks.get(l.blockNumber);
-    steps.push({ event: l.eventName, txHash: l.transactionHash, block: l.blockNumber, time: Number(b.timestamp) });
+    steps.push({ event: l.eventName, label, txHash: l.transactionHash, block: l.blockNumber, time: Number(b.timestamp) });
   }
   return { ...t, steps };
 }
@@ -726,7 +758,30 @@ export async function readTransparency(c, limit = TRANSPARENCY_LIMIT) {
   const transfers = [];
   for (let i = 0; i < ids.length; i += 25) transfers.push(...(await Promise.all(ids.slice(i, i + 25).map((id) => getTransfer(c, id)))));
   const market = await readMarket(c, referenceRate, maxSpreadBps);
-  return summarizeTransparency({ transfers, cashiers: Object.values(market.byAddress), referenceRate, maxSpreadBps, nextId });
+  const out = summarizeTransparency({ transfers, cashiers: Object.values(market.byAddress), referenceRate, maxSpreadBps, nextId });
+  out.inverse = c.cfg.inversa ? await readInverseTotals(c, limit).catch(() => null) : null;
+  return out;
+}
+
+/// Pure: MX -> US totals. Delivered = Paid or Confirmed (the Zelle was sent).
+export function summarizeInverse(transfers, total = transfers.length) {
+  const done = transfers.filter((t) => ['Paid', 'Confirmed'].includes(t.statusName));
+  return {
+    total,
+    completed: done.length,
+    mxn: done.reduce((a, t) => a + t.amountMXN, 0n),
+    usd: done.reduce((a, t) => a + t.amountUSD, 0n),
+    inProgress: transfers.filter((t) => ['Reserved', 'Assigned'].includes(t.statusName)).length,
+  };
+}
+
+async function readInverseTotals(c, limit) {
+  const nextId = await readInv(c, 'nextId');
+  const ids = [];
+  for (let i = nextId; i > 0n && ids.length < limit; i--) ids.push(i);
+  const transfers = [];
+  for (let i = 0; i < ids.length; i += 25) transfers.push(...(await Promise.all(ids.slice(i, i + 25).map((id) => getInverseTransfer(c, id)))));
+  return summarizeInverse(transfers, Number(nextId));
 }
 
 // ---------- MX -> US (RemesaInversa) ----------

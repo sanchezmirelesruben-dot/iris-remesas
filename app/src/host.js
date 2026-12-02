@@ -16,7 +16,7 @@ import {
 } from '@parity/product-sdk/host';
 import { SignerManager } from '@parity/product-sdk/wallet';
 import { devnet_asset_hub } from '@parity/product-sdk-descriptors/devnet-asset-hub';
-import { Remesa, RemesaInversa } from './chain.js';
+import { MockUSD, Remesa, RemesaInversa } from './chain.js';
 import { ALLOCATED, NOT_AVAILABLE, REJECTED, allocationCode, hostErrorCode, withRecovery } from './permissions.js';
 
 // Rethrows a Host failure as its short code (the screens explain it); anything else goes through unchanged.
@@ -90,6 +90,8 @@ async function bindContract(h) {
   const opts = { defaultOrigin: h.me.address, defaultSigner: signer };
   h.contracts = { remesa: createContract(h.runtime, h.remesa, Remesa.abi, opts) };
   if (h.inversa) h.contracts.inversa = createContract(h.runtime, h.inversa, RemesaInversa.abi, opts);
+  // The digital dollar (MockUSD in the demo): a cashier approves and deposits collateral from the phone.
+  if (h.usd) h.contracts.usd = createContract(h.runtime, h.usd, MockUSD.abi, opts);
   h.contract = h.contracts.remesa;
 }
 
@@ -118,10 +120,10 @@ async function askGas(h) {
 
 /// Connects the person's Product account and asks for gas. Like the workshop, the account stays connected whatever the
 /// gas answer is: h.gas tells the screen whether to warn, and a movement that fails for lack of gas asks again.
-export async function connectHost(remesa, index = PRODUCT_INDEX, inversa = '') {
+export async function connectHost(remesa, index = PRODUCT_INDEX, inversa = '', usd = '') {
   const productId = await productIdNow();
   if (!productId) throw new Error(`No reconozco el dominio ${location.hostname}`);
-  const h = { remesa, inversa, productId, index, txExtVersion: PIPELINE_PGAS, gas: null };
+  const h = { remesa, inversa, usd, productId, index, txExtVersion: PIPELINE_PGAS, gas: null };
   try {
     const client = await createChainClient({ chains: { assetHub: devnet_asset_hub } });
     h.runtime = createContractRuntimeFromClient(client.raw.assetHub, devnet_asset_hub, { at: 'best' });
@@ -149,6 +151,16 @@ export async function openExternal(url) {
     return /PermissionDenied/i.test(JSON.stringify(r?.error ?? '') + String(r?.error?.message ?? '')) ? 'denied' : 'failed';
   } catch {
     return 'failed';
+  }
+}
+
+/// Asks one of the Host's device permissions ("Biometrics", "Clipboard"…). true / false / null (cannot ask here).
+export async function askDevicePermission(kind) {
+  try {
+    const r = await withTimeout(requestDevicePermission(kind), ALLOWANCE_MS, null);
+    return r?.ok ? r.value === true : null;
+  } catch {
+    return null;
   }
 }
 
@@ -196,7 +208,7 @@ export async function connectIndex(h, index) {
   try {
     const account = await h.manager.getProductAccount(h.productId, index);
     if (!account.ok) throw account.error;
-    const next = { remesa: h.remesa, inversa: h.inversa, productId: h.productId, runtime: h.runtime, manager: h.manager, index, me: account.value, txExtVersion: PIPELINE_PGAS, gas: null };
+    const next = { remesa: h.remesa, inversa: h.inversa, usd: h.usd, productId: h.productId, runtime: h.runtime, manager: h.manager, index, me: account.value, txExtVersion: PIPELINE_PGAS, gas: null };
     await bindContract(next);
     await askGas(next);
     return next;

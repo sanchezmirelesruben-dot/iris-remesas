@@ -9,8 +9,10 @@ import '@fontsource/inter/latin-700.css';
 import '@fontsource/inter/latin-800.css';
 import './styles.css';
 import { applyTheme, savedTheme } from './theme.js';
+import { startI18n } from './i18n.js';
 
 applyTheme(savedTheme()); // browser bar color for the saved or system theme
+startI18n(); // English on: translates what React draws (src/i18n.js)
 
 const root = document.getElementById('root');
 // Inside the Polkadot App there is no console: show the crash instead of a black screen.
