@@ -784,3 +784,10 @@ nav a.on { background: var(--accent); color: var(--accent-ink); }
 .cobro-actions { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
 .cobro-actions .primary { grid-column: 1 / -1; }
 .cobro-banner { margin-bottom: 4px; }
+
+/* Signed-in card: photo, @username and account links */
+.session-links { flex-basis: 100%; display: flex; flex-wrap: wrap; gap: 6px 18px; }
+.session-links .add-account { flex-basis: auto; }
+.session-card .account-switcher { flex-basis: 100%; margin-top: 4px; }
+.other-accounts { margin-top: 12px; text-align: center; }
+.other-accounts .account-switcher { margin-top: 0; }

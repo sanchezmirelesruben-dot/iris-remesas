@@ -169,7 +169,8 @@ function readAccounts() {
   const a = LS.get(ACCOUNTS_KEY);
   const list = Array.isArray(a?.list) ? a.list.filter((i) => Number.isInteger(i) && i >= 0 && i < MAX_ACCOUNTS) : [];
   const current = Number.isInteger(a?.current) && a.current >= 0 && a.current < MAX_ACCOUNTS ? a.current : 0;
-  return { current, list: [...new Set([0, current, ...list])].sort((x, y) => x - y) };
+  const previous = Number.isInteger(a?.previous) && a.previous >= 0 && a.previous < MAX_ACCOUNTS ? a.previous : null;
+  return { current, previous, list: [...new Set([0, current, ...list])].sort((x, y) => x - y) };
 }
 
 // ---------- navigation history (back button and phone back gesture) ----------
@@ -342,6 +343,20 @@ export default function App() {
     return () => clearInterval(t);
   }, []);
 
+  // The profile of the signed-in account, so the start screen shows "@ruben" and the photo, not only an address.
+  const sessionAddr = host?.conns?.abuelita ? getAddress(host.conns.abuelita.h.me.h160Address) : null;
+  const [sessionProfile, setSessionProfile] = useState(null);
+  useEffect(() => {
+    if (!sessionAddr || !cfg) return setSessionProfile(null);
+    let alive = true;
+    ch.getProfile(ch.connect(cfg), sessionAddr)
+      .then((p) => alive && setSessionProfile(p))
+      .catch(() => alive && setSessionProfile(null));
+    return () => {
+      alive = false;
+    };
+  }, [sessionAddr, cfg, tick]);
+
   // A payment link ("#pagar/maria/100"): remember who and how much, and open the send form with them filled in.
   // Inside the Polkadot App the person signs in first, on the start screen, which shows the request.
   useEffect(() => {
@@ -491,14 +506,35 @@ export default function App() {
     // Connected either way; a "no" to gas only gets a warning (it is asked again when a movement needs it).
     if (h.gas === 'Rejected') setToast(ERROR_ES.GasRejectedOnConnect);
   };
+  /// Seen on a phone (2026-12-02): after "Agregar otra cuenta" the person went back without signing the new account
+  /// up, and from then on every sign-in opened that empty account instead of theirs. So: if the account in use has
+  /// no @username and another account of this device has one, go back to it (the previous one first). Not when the
+  /// person is on the sign-up form on purpose.
+  const registeredOrBack = async (m, h) => {
+    const base = ch.connect(cfg);
+    const mine = await ch.getProfile(base, getAddress(h.me.h160Address)).catch(() => null);
+    if (!mine || mine.username) return h; // signed up (or cannot tell right now): keep it
+    const a = readAccounts();
+    for (const i of new Set([a.previous, ...a.list].filter((i) => Number.isInteger(i) && i !== h.index))) {
+      const p = await ch.getProfile(base, getAddress(await m.productAddress(h, i))).catch(() => null);
+      if (!p?.username) continue;
+      LS.set(ACCOUNTS_KEY, { ...a, current: i, previous: null });
+      return m.connectIndex(h, i);
+    }
+    return h;
+  };
   /// Signs in (if needed) and opens `target`: the role's home by default, or the sign-up form for "Crear cuenta".
   const connectRole = (role, target = HOST_PAGE[role]) =>
     run('Iniciando sesión con la Polkadot App', async () => {
       setInfo(null);
       if (pendingCobro && target === HOST_PAGE[role]) target = `${HOST_PAGE.abuelita}/accion`; // pay the request
-      if (!host.conns[role]) {
-        const m = await import('./host.js');
-        keepConn(m, await m.connectHost(cfg.remesa, readAccounts().current, cfg.inversa));
+      const m = await import('./host.js');
+      const had = host.conns[role]?.h;
+      let h = had ?? (await m.connectHost(cfg.remesa, readAccounts().current, cfg.inversa));
+      if (!target.endsWith('/crear')) h = await registeredOrBack(m, h);
+      if (h !== had) {
+        keepConn(m, h);
+        moveCache.clear();
       }
       go(target);
     });
@@ -524,7 +560,7 @@ export default function App() {
       const h = host.conns.abuelita?.h ?? (await m.connectHost(cfg.remesa, readAccounts().current, cfg.inversa));
       const next = index === h.index ? h : await m.connectIndex(h, index);
       const a = readAccounts();
-      LS.set(ACCOUNTS_KEY, { current: index, list: [...new Set([...a.list, index])] });
+      LS.set(ACCOUNTS_KEY, { current: index, previous: null, list: [...new Set([...a.list, index])] });
       keepConn(m, next);
       moveCache.clear();
       go(target);
@@ -539,16 +575,17 @@ export default function App() {
       const base = ch.connect(cfg);
       const a = readAccounts();
       const known = new Set(a.list);
+      // The first account with no @username, known or not: an account created before and left without signing up
+      // is used again instead of making one more.
       let free = null;
       for (let i = 0; i < MAX_ACCOUNTS && free === null; i++) {
-        if (known.has(i)) continue;
         const p = await ch.getProfile(base, getAddress(await m.productAddress(h, i)));
         if (p.username) known.add(i);
         else free = i;
       }
       if (free === null) throw new Error('TooManyAccounts');
-      const next = await m.connectIndex(h, free);
-      LS.set(ACCOUNTS_KEY, { current: free, list: [...known, free] });
+      const next = free === h.index ? h : await m.connectIndex(h, free);
+      LS.set(ACCOUNTS_KEY, { current: free, previous: free === h.index ? a.previous : h.index, list: [...known, free] });
       keepConn(m, next);
       moveCache.clear();
       go(`${HOST_PAGE.abuelita}/crear`);
@@ -575,6 +612,8 @@ export default function App() {
           onLogin={() => connectRole('abuelita')}
           onCreate={() => connectRole('abuelita', `${HOST_PAGE.abuelita}/crear`)}
           onAdd={addAccount}
+          profile={sessionProfile}
+          accounts={{ list: listAccounts, add: addAccount, switchTo: switchAccount }}
           onLogout={() => logout({ wipe: false })}
           onDemo={() => setHost(null)}
           onExit={() => setExitAsk(true)}
@@ -1605,25 +1644,41 @@ const homeRate = (state) => ch.marketRate(state?.market);
 
 // Inside the Polkadot App, before connecting: a welcome screen. No addresses, tokens or gas on screen.
 /// Inside the Polkadot App: whether this device is signed in to Iris, with the way in or out.
-function SessionCard({ session, busy, ready, onLogin, onCreate, onAdd, onLogout }) {
+function SessionCard({ session, profile, accounts, busy, ready, onLogin, onCreate, onAdd, onLogout }) {
+  const [switching, setSwitching] = useState(false);
   if (session)
     return (
       <div className="session-card on wrap">
-        <span className="session-icon">
-          <Icon name="shield" size={20} />
-        </span>
+        {profile?.username ? (
+          <Avatar profile={profile} size={44} />
+        ) : (
+          <span className="session-icon">
+            <Icon name="shield" size={20} />
+          </span>
+        )}
         <span className="session-text">
-          <strong>Sesión iniciada</strong>
-          <small className="mono">{short(session)}</small>
+          <strong>{profile?.username ? `@${profile.username}` : profile ? 'Cuenta sin registrar' : 'Sesión iniciada'}</strong>
+          <small>
+            {profile?.name ? `${profile.name} · ` : ''}
+            <span className="mono">{short(session)}</span>
+          </small>
         </span>
         <button type="button" className="small-btn" disabled={!!busy} onClick={onLogout}>
           Cerrar sesión
         </button>
-        {onAdd && (
-          <button type="button" className="link add-account" disabled={!!busy || !ready} onClick={onAdd}>
-            + Agregar otra cuenta
-          </button>
-        )}
+        <span className="session-links">
+          {accounts && (
+            <button type="button" className="link add-account" disabled={!!busy || !ready} onClick={() => setSwitching(!switching)}>
+              {switching ? 'Ocultar mis cuentas' : 'Cambiar de cuenta'}
+            </button>
+          )}
+          {onAdd && (
+            <button type="button" className="link add-account" disabled={!!busy || !ready} onClick={onAdd}>
+              + Agregar otra cuenta
+            </button>
+          )}
+        </span>
+        {switching && accounts && <AccountSwitcher accounts={accounts} busy={busy} />}
       </div>
     );
   return (
@@ -1655,19 +1710,19 @@ function SessionCard({ session, busy, ready, onLogin, onCreate, onAdd, onLogout 
 }
 
 /// Inside the Polkadot App: the person's accounts on this device (tap one to use it) and "Crear otra cuenta".
-function AccountSwitcher({ ctx, go, link }) {
-  const { accounts, busy } = ctx;
+function AccountSwitcher({ accounts, busy }) {
   const [rows, setRows] = useState(null);
+  // Read once when it opens: `accounts` is a new object on every render of the app (the clock ticks every second).
   useEffect(() => {
     let alive = true;
     accounts
       .list()
-      .then((r) => alive && setRows(r))
+      .then((r) => alive && setRows(r.filter((x) => x.username || x.current))) // empty accounts only if in use
       .catch(() => alive && setRows([]));
     return () => {
       alive = false;
     };
-  }, [accounts]);
+  }, []);
   const others = (rows ?? []).filter((r) => !r.current);
   return (
     <div className="card account-switcher">
@@ -1724,10 +1779,31 @@ function CrearCuenta({ ctx, link, go }) {
         <button type="button" className="primary big-btn" onClick={() => go(link('inicio'))}>
           Ir a mi cuenta
         </button>
-        {ctx.accounts && <AccountSwitcher ctx={ctx} go={go} link={link} />}
+        {ctx.accounts && <AccountSwitcher accounts={ctx.accounts} busy={ctx.busy} />}
       </div>
     );
-  return <Registro ctx={ctx} role="nieta" profile={p} hasClabe={state.hasBank} onDone={done} onCancel={() => go(link('inicio'))} />;
+  return (
+    <>
+      <Registro ctx={ctx} role="nieta" profile={p} hasClabe={state.hasBank} onDone={done} onCancel={() => go(link('inicio'))} />
+      {ctx.accounts && <OtherAccounts ctx={ctx} />}
+    </>
+  );
+}
+
+/// On the sign-up form of an account with no @username: "¿Ya tienes cuenta?" and the accounts of this device.
+function OtherAccounts({ ctx }) {
+  const [open, setOpen] = useState(false);
+  return (
+    <div className="screen other-accounts">
+      {open ? (
+        <AccountSwitcher accounts={ctx.accounts} busy={ctx.busy} />
+      ) : (
+        <button type="button" className="link" onClick={() => setOpen(true)}>
+          ¿Ya tienes una cuenta en este teléfono? Usa esa
+        </button>
+      )}
+    </div>
+  );
 }
 
 // The welcome screen's moving background: soft gold light and a floating network like the Iris mark.
@@ -1764,7 +1840,7 @@ function WelcomeBackdrop() {
   );
 }
 
-function HostHome({ state, busy, ready, session, request, onPick, onLogin, onCreate, onAdd, onLogout, onDemo, onExit, onOps }) {
+function HostHome({ state, busy, ready, session, profile, accounts, request, onPick, onLogin, onCreate, onAdd, onLogout, onDemo, onExit, onOps }) {
   const rate = homeRate(state);
   return (
     <>
@@ -1791,7 +1867,7 @@ function HostHome({ state, busy, ready, session, request, onPick, onLogin, onCre
             </span>
           </div>
         )}
-        {onLogin && <SessionCard session={session} busy={busy} ready={ready} onLogin={onLogin} onCreate={onCreate} onAdd={onAdd} onLogout={onLogout} />}
+        {onLogin && <SessionCard session={session} profile={profile} accounts={accounts} busy={busy} ready={ready} onLogin={onLogin} onCreate={onCreate} onAdd={onAdd} onLogout={onLogout} />}
         <button className="action-card" disabled={!!busy || !ready} onClick={() => onPick('abuelita')}>
           <span className="action-icon send">
             <Icon name="send" />
@@ -1966,6 +2042,7 @@ function Inicio({ ctx, roles, link, start, onExit }) {
           <Icon name="chevron" size={18} />
         </a>
       )}
+      {!profile.username && ctx.accounts && <OtherAccounts ctx={ctx} />}
 
       <div className="hero-card">
         <img src={`${import.meta.env.BASE_URL}iris-mark.png`} alt="" className="hero-mark" />
